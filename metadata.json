@@ -1,0 +1,6 @@
+{
+  "name": "ATMA - Asesmen Talenta Muda Akademik",
+  "description": "Sistem CBT Resmi ATMA (Asesmen Talenta Muda Akademik) & Olimpiade Siswa Nasional oleh LKP Prestasi Nusantara. Mengukur Potensi, Meraih Prestasi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
