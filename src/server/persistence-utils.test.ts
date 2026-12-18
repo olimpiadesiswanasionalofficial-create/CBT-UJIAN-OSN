@@ -1,0 +1,143 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  loadPersistedSnapshotSafe,
+  mergePersistedConfigNonDestructive,
+  mergePersistedExternalSyncSettingsNonDestructive,
+  resolveStoreFilePaths,
+  writeStoreAtomicWithBackup,
+} from './persistence-utils';
+
+test('mergePersistedConfigNonDestructive preserves all previously published config values including REKENING_PEMBAYARAN and empty strings', () => {
+  const defaults = {
+    ANTI_CHEAT_ENABLED: 'TRUE',
+    DURASI_UJIAN_MENIT: '20',
+    BATAS_KUOTA_UJIAN: '2',
+    REKENING_PEMBAYARAN: 'BCA 555-512-4926 A/N ATMA',
+    META_PIXEL_ID: '1813597179968233',
+    META_PIXEL_ENABLED: 'TRUE',
+    CERT_BG_FINAL: '',
+  };
+
+  const saved = {
+    ANTI_CHEAT_ENABLED: 'FALSE',
+    DURASI_UJIAN_MENIT: '45',
+    BATAS_KUOTA_UJIAN: '5',
+    REKENING_PEMBAYARAN: 'MANDIRI 123-456-7890 A/N PANITIA PUSAT',
+    META_PIXEL_ID: '',
+    META_PIXEL_ENABLED: 'FALSE',
+    CERT_BG_FINAL: 'https://cdn.example.com/final-bg.png',
+  };
+
+  const merged = mergePersistedConfigNonDestructive(defaults, saved);
+  assert.equal(merged.ANTI_CHEAT_ENABLED, 'FALSE');
+  assert.equal(merged.DURASI_UJIAN_MENIT, '45');
+  assert.equal(merged.BATAS_KUOTA_UJIAN, '5');
+  assert.equal(merged.REKENING_PEMBAYARAN, 'MANDIRI 123-456-7890 A/N PANITIA PUSAT');
+  assert.equal(merged.META_PIXEL_ID, '');
+  assert.equal(merged.META_PIXEL_ENABLED, 'FALSE');
+  assert.equal(merged.CERT_BG_FINAL, 'https://cdn.example.com/final-bg.png');
+});
+
+test('mergePersistedExternalSyncSettingsNonDestructive preserves saved Puspresnas and Bot WA settings', () => {
+  const defaults = {
+    enabled: true,
+    allowCompanionFullAccess: true,
+    webhookUrl: 'https://default-bot.run.app/api/external-app/webhook',
+    exportUrl: 'https://default-bot.run.app/api/external-app/export',
+    puspresnas: {
+      enabled: true,
+      autoSync: true,
+      allowFullReadAccess: true,
+      appUrl: 'https://puspresnas-lovat.vercel.app/',
+      webhookUrl: 'https://puspresnas-lovat.vercel.app/api/external-app/webhook',
+      exportUrl: 'https://puspresnas-lovat.vercel.app/api/external-app/export',
+    },
+  };
+
+  const saved = {
+    enabled: false,
+    allowCompanionFullAccess: true,
+    webhookUrl: 'https://custom-bot.run.app/api/external-app/webhook',
+    exportUrl: 'https://custom-bot.run.app/api/external-app/export',
+    puspresnas: {
+      enabled: true,
+      autoSync: false,
+      allowFullReadAccess: true,
+      appUrl: 'https://puspresnas-lovat.vercel.app/',
+      webhookUrl: '',
+      exportUrl: '',
+    },
+  };
+
+  const merged = mergePersistedExternalSyncSettingsNonDestructive(defaults, saved);
+  assert.equal(merged.enabled, false);
+  assert.equal(merged.webhookUrl, 'https://custom-bot.run.app/api/external-app/webhook');
+  assert.equal(merged.puspresnas.autoSync, false);
+  assert.equal(merged.puspresnas.webhookUrl, '');
+});
+
+test('writeStoreAtomicWithBackup and loadPersistedSnapshotSafe recover cleanly even when primary file is corrupted', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cbt-persist-test-'));
+  try {
+    const primaryPath = path.join(tmpDir, '.cbt-store.json');
+    const backupPath = path.join(tmpDir, '.cbt-store.backup.json');
+
+    const snapshot = {
+      db_initialized: true,
+      officialBankVersion: 'atma-2026-v5',
+      config: { REKENING_PEMBAYARAN: 'BRI 9999-8888 A/N OSN' },
+      questions: [{ idSoal: 'Q-REAL-1', teksSoal: 'Real Soal' }],
+      students: [{ idSiswa: 'STU-REAL-1', namaAnak: 'BUDI', tokenAkses: 'OSN-REAL1' }],
+      results: [{ idHasil: 'RES-REAL-1', nilaiAkhir: 92 }],
+    };
+
+    const wrote = writeStoreAtomicWithBackup(primaryPath, backupPath, snapshot);
+    assert.equal(wrote, true);
+    assert.equal(fs.existsSync(primaryPath), true);
+    assert.equal(fs.existsSync(backupPath), true);
+
+    // Simulate primary corruption during interrupted write
+    fs.writeFileSync(primaryPath, '{"db_initialized":true,"students":[corrupted', 'utf8');
+
+    const recovered = loadPersistedSnapshotSafe(primaryPath, backupPath);
+    assert.equal(recovered.ok, true);
+    if (recovered.ok) {
+      assert.equal(recovered.source, backupPath);
+      assert.equal((recovered.data['students'] as any[]).length, 1);
+      assert.equal((recovered.data['questions'] as any[]).length, 1);
+      assert.equal((recovered.data['results'] as any[]).length, 1);
+      assert.equal((recovered.data['config'] as any).REKENING_PEMBAYARAN, 'BRI 9999-8888 A/N OSN');
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveStoreFilePaths honors explicit CBT_STORE_PATH and locates existing store in cwd', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cbt-paths-test-'));
+  try {
+    const customPath = path.join(tmpDir, 'custom-store.json');
+    const resolvedCustom = resolveStoreFilePaths({
+      env: { CBT_STORE_PATH: customPath },
+      cwd: tmpDir,
+      moduleDir: tmpDir,
+    });
+    assert.equal(resolvedCustom.primaryPath, path.resolve(customPath));
+    assert.equal(resolvedCustom.backupPath, path.resolve(customPath).replace(/\.json$/i, '.backup.json'));
+
+    const cwdStore = path.join(tmpDir, '.cbt-store.json');
+    fs.writeFileSync(cwdStore, JSON.stringify({ students: [], questions: [], results: [] }), 'utf8');
+    const resolvedCwd = resolveStoreFilePaths({
+      env: {},
+      cwd: tmpDir,
+      moduleDir: tmpDir,
+    });
+    assert.equal(resolvedCwd.primaryPath, path.resolve(cwdStore));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

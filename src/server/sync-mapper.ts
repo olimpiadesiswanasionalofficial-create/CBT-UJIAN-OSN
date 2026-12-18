@@ -1,10 +1,58 @@
 import type { ExamResult, Question, Student, SystemConfig } from './cbt-storage';
 import {
+  normalizeStudentRowIndices,
+  resolveExternalFinalTicketStatus,
+  syncResultsFinalTicketStatus,
+} from './final-ticket-utils';
+import {
   buildQuestionContentSignature,
   normalizeCategoryLabel,
   normalizeStageLabel,
   normalizeSubjectLabel,
 } from './question-bank-utils';
+import {
+  type ExternalCertificate,
+  PUSPRESNAS_APP_ID,
+  PUSPRESNAS_APP_NAME,
+  PUSPRESNAS_APP_URL,
+  type PuspresnasSyncSettings,
+  buildExternalCertificates,
+} from './puspresnas-sync-utils';
+import {
+  buildStudentCompletedStagesMap,
+  doesStudentMatchExamStageFilter,
+  formatPhoneWithCountryCode,
+} from '../app/utils/contact-export';
+
+import {
+  CANONICAL_CBT_DOMAIN,
+  type NormalizedBotParticipant,
+  type ParticipantRegistrationSource,
+  buildCanonicalCbtEndpoints,
+  buildExaminedSummary,
+  buildSyncedSourceBreakdown,
+  detectCategoryFromText,
+  ensureStudentPerMapelMaps,
+  extractAllBotParticipantsFromPayload,
+  extractAllExamResultsFromPayload,
+  extractPhoneFromAnyField,
+  mergeStudentSubjectsNonDestructive,
+  parseFormattedSavedContact,
+  syncStudentExamUsageFromResults,
+  synthesizeParticipantsFromExamResults,
+} from './bot-contact-sync-utils';
+import { normalizeIndonesianPhone } from './student-login-and-fictitious-utils';
+import { applyFinalTicketStatusForSubject, canonicalizeSubjectKey } from './subject-policy-utils';
+
+export {
+  CANONICAL_CBT_DOMAIN,
+  buildCanonicalCbtEndpoints,
+  buildExaminedSummary,
+  buildSyncedSourceBreakdown,
+  syncStudentExamUsageFromResults,
+  extractAllBotParticipantsFromPayload,
+};
+export type { ParticipantRegistrationSource };
 
 export const SOURCE_APP_ID = '8a591da2-9b17-45c6-8274-ea1d5f924f88';
 export const TARGET_APP_ID = '57949ba7-42ed-4f68-a6a6-b5311e7d8fdc';
@@ -41,6 +89,9 @@ export interface ExternalParticipant {
   kuotaTerpakai: number;
   batasKuota: number;
   waktuDaftar: string;
+  nisn?: string;
+  sumberDaftar?: ParticipantRegistrationSource;
+  catatanKontak?: string;
 }
 
 export interface ExternalInfoItem {
@@ -60,14 +111,35 @@ export function sanitizeResultsForExternalSync(results: ExamResult[]): ExternalE
   });
 }
 
+export interface UnexaminedParticipantForBot extends ExternalParticipant {
+  nomorWaE164: string;
+  sudahUjianBabakApapun: false;
+  totalUjianSelesai: 0;
+  statusUjian: 'BELUM_UJIAN_BABAK_APAPUN';
+  followUpReason: string;
+  followUpPriority: 'HIGH';
+}
+
 export interface ExternalWebhookPayload {
   sourceAppId: string;
+  sourceAppUrl: string;
+  appDomain: string;
   targetAppId: string;
   event: string;
   syncedAt: string;
+  cbtEndpoints: ReturnType<typeof buildCanonicalCbtEndpoints>;
   participants: ExternalParticipant[];
+  unexaminedParticipants?: UnexaminedParticipantForBot[];
+  belumUjianParticipants?: UnexaminedParticipantForBot[];
+  followUpSummary?: {
+    totalUnexamined: number;
+    targetAppId: string;
+    targetAppName: string;
+    generatedAt: string;
+  };
   students?: Student[];
   results?: ExternalExamResult[];
+  certificates?: ExternalCertificate[];
   infoItems: ExternalInfoItem[];
 }
 
@@ -76,6 +148,7 @@ export interface ExternalSyncSettings {
   allowCompanionFullAccess: boolean;
   webhookUrl: string;
   exportUrl: string;
+  puspresnas?: PuspresnasSyncSettings;
 }
 
 export interface NormalizedHandoverPayload {
@@ -83,6 +156,12 @@ export interface NormalizedHandoverPayload {
   results: unknown[];
   questions: unknown[];
   infoItems: unknown[];
+  sourceCounts?: {
+    manual: number;
+    otomatis: number;
+    kontakTersimpan: number;
+    cbtPortal: number;
+  };
   schedules?: Record<string, unknown>;
   publicConfig?: Record<string, unknown>;
   config?: Record<string, unknown>;
@@ -119,13 +198,36 @@ export interface PublicSafeConfig {
 export interface ExternalExportPayload {
   status: 'success';
   sourceAppId: string;
+  sourceAppUrl: string;
+  appDomain: string;
   targetAppId: string;
   exportedAt: string;
+  cbtEndpoints: ReturnType<typeof buildCanonicalCbtEndpoints>;
   participants: ExternalParticipant[];
+  unexaminedParticipants: UnexaminedParticipantForBot[];
+  belumUjianParticipants: UnexaminedParticipantForBot[];
+  certificates: ExternalCertificate[];
   infoItems: ExternalInfoItem[];
   students: Student[];
   results: ExternalExamResult[];
   questions: Question[];
+  pusatPrestasiNasional: {
+    appId: string;
+    appName: string;
+    appUrl: string;
+    allowFullReadAccess: boolean;
+    allowDataFetch: boolean;
+    allowScrape: boolean;
+    autoSyncEnabled: boolean;
+    endpoints: {
+      export: string;
+      certificates: string;
+      participants: string;
+      search: string;
+      verify: string;
+      manifest: string;
+    };
+  };
   schedules: {
     simulasi: { status: string; durasiMenit: number };
     penyisihan: { mulai: string; selesai: string; durasiMenit: number };
@@ -136,9 +238,19 @@ export interface ExternalExportPayload {
     totalParticipants: number;
     totalStudents: number;
     totalResults: number;
+    totalCertificates: number;
     totalQuestions: number;
     totalFinalPaid: number;
     totalSimulasiSelesai: number;
+    totalUnexamined: number;
+    totalBelumUjian: number;
+    sourceBreakdown: {
+      total: number;
+      manual: number;
+      otomatis: number;
+      kontakTersimpan: number;
+      cbtPortal: number;
+    };
   };
 }
 
@@ -191,11 +303,12 @@ export function validateExternalSyncUrl(rawUrl: string): { valid: boolean; url?:
       return { valid: false, error: 'Host internal, lokal, atau alamat metadata tidak diizinkan.' };
     }
     const hostLower = parsed.hostname.toLowerCase();
-    if (hostLower === 'ai.studio' || hostLower === 'aistudio.google.com' || hostLower.endsWith('.ai.studio')) {
+    // Block AI Studio editor URLs (ai.studio/apps/... or aistudio.google.com), while allowing published custom app domains like ujiancbt.ai.studio or <app>.ai.studio
+    if (hostLower === 'ai.studio' || hostLower === 'www.ai.studio' || hostLower === 'aistudio.google.com') {
       return {
         valid: false,
         error:
-          'URL ai.studio/apps/... adalah link halaman editor AI Studio, bukan URL server API. Gunakan URL publik hasil Deploy Cloud Run (*.run.app tanpa ais-dev-).',
+          'URL ai.studio/apps/... adalah link halaman editor AI Studio, bukan URL server API. Gunakan domain aplikasi publik (mis. https://ujiancbt.ai.studio atau *.run.app tanpa ais-dev-).',
       };
     }
     return { valid: true, url: parsed.toString() };
@@ -340,8 +453,50 @@ export function mapStudentsToExternalParticipants(
       kuotaTerpakai: Number(student.kuotaTerpakai) || 0,
       batasKuota: Number(student.batasKuota) || 2,
       waktuDaftar: student.timestampDaftar || '',
+      nisn: student.nisn || '',
+      sumberDaftar: student.sumberDaftar || 'CBT_PORTAL',
+      ...(student.catatanKontak ? { catatanKontak: student.catatanKontak } : {}),
     };
   });
+}
+
+export function mapUnexaminedParticipantsForBot(
+  students: Student[],
+  results: ExamResult[],
+  config: SystemConfig,
+  options?: { includeFictitious?: boolean }
+): UnexaminedParticipantForBot[] {
+  const includeFictitious = options?.includeFictitious === true;
+  const stagesMap = buildStudentCompletedStagesMap(students, results);
+
+  const unexaminedStudents = students.filter((stu, idx) => {
+    const isDummy =
+      stu.isFictitious === true ||
+      String(stu.idSiswa || '').trim().toUpperCase().startsWith('SISWA-');
+    if (!includeFictitious && isDummy) {
+      return false;
+    }
+    return doesStudentMatchExamStageFilter(stu, idx, 'NOT_YET', stagesMap);
+  });
+
+  const mapped = mapStudentsToExternalParticipants(unexaminedStudents, results, config);
+  return mapped.map((p) => ({
+    ...p,
+    statusSimulasi: 'Belum',
+    statusPenyisihan: 'Belum',
+    statusFinal: 'Belum',
+    skorTerakhir: null,
+    skorSimulasi: null,
+    skorPenyisihan: null,
+    skorFinal: null,
+    nomorWaE164: formatPhoneWithCountryCode(p.nomorWa),
+    sudahUjianBabakApapun: false,
+    totalUjianSelesai: 0,
+    statusUjian: 'BELUM_UJIAN_BABAK_APAPUN',
+    followUpReason:
+      'Sudah mendaftar namun belum mengerjakan ujian pada babak apapun (Simulasi Ujian, Babak Penyisihan, maupun Babak Final).',
+    followUpPriority: 'HIGH',
+  }));
 }
 
 export function buildExternalInfoItems(
@@ -408,30 +563,60 @@ export function buildExternalExportPayload(
   results: ExamResult[],
   questions: Question[],
   config: SystemConfig,
-  customInfoItems: ExternalInfoItem[] = []
+  customInfoItems: ExternalInfoItem[] = [],
+  puspresnasOptions?: { allowFullReadAccess?: boolean; autoSyncEnabled?: boolean; appUrl?: string }
 ): ExternalExportPayload {
-  const participants = mapStudentsToExternalParticipants(students, results, config);
+  const syncedResults = syncResultsFinalTicketStatus(results, students);
+  const participants = mapStudentsToExternalParticipants(students, syncedResults, config);
+  const unexaminedParticipants = mapUnexaminedParticipantsForBot(students, syncedResults, config);
+  const resolvedAppUrl = String(puspresnasOptions?.appUrl ?? PUSPRESNAS_APP_URL).trim();
+  const certificates = buildExternalCertificates(students, syncedResults, resolvedAppUrl);
   const infoItems = buildExternalInfoItems(
     config,
     {
       totalStudents: students.length,
-      totalResults: results.length,
+      totalResults: syncedResults.length,
       totalQuestions: questions.length,
     },
     customInfoItems
   );
   const publicConfig = buildPublicSafeConfig(config);
+  const allowRead = puspresnasOptions?.allowFullReadAccess !== false;
+  const autoSync = puspresnasOptions?.autoSyncEnabled !== false;
 
   return {
     status: 'success',
     sourceAppId: SOURCE_APP_ID,
+    sourceAppUrl: CANONICAL_CBT_DOMAIN,
+    appDomain: CANONICAL_CBT_DOMAIN,
     targetAppId: TARGET_APP_ID,
     exportedAt: new Date().toISOString(),
+    cbtEndpoints: buildCanonicalCbtEndpoints(CANONICAL_CBT_DOMAIN),
     participants,
+    unexaminedParticipants,
+    belumUjianParticipants: unexaminedParticipants,
+    certificates,
     infoItems,
     students,
-    results: sanitizeResultsForExternalSync(results),
+    results: sanitizeResultsForExternalSync(syncedResults),
     questions,
+    pusatPrestasiNasional: {
+      appId: PUSPRESNAS_APP_ID,
+      appName: PUSPRESNAS_APP_NAME,
+      appUrl: resolvedAppUrl,
+      allowFullReadAccess: allowRead,
+      allowDataFetch: allowRead,
+      allowScrape: allowRead,
+      autoSyncEnabled: autoSync,
+      endpoints: {
+        export: '/api/puspresnas/export',
+        certificates: '/api/puspresnas/certificates',
+        participants: '/api/puspresnas/participants',
+        search: '/api/puspresnas/search',
+        verify: '/api/puspresnas/verify',
+        manifest: '/api/puspresnas/manifest',
+      },
+    },
     schedules: {
       simulasi: {
         status: 'BUKA_24_7',
@@ -453,9 +638,13 @@ export function buildExternalExportPayload(
       totalParticipants: participants.length,
       totalStudents: students.length,
       totalResults: results.length,
+      totalCertificates: certificates.length,
       totalQuestions: questions.length,
       totalFinalPaid: students.filter((s) => s.statusTiketFinal === 'AKTIF_LUNAS').length,
       totalSimulasiSelesai: participants.filter((p) => p.statusSimulasi === 'Selesai').length,
+      totalUnexamined: unexaminedParticipants.length,
+      totalBelumUjian: unexaminedParticipants.length,
+      sourceBreakdown: buildSyncedSourceBreakdown(students),
     },
   };
 }
@@ -464,83 +653,215 @@ export function mergeIncomingExternalParticipants(
   existingStudents: Student[],
   incoming: unknown[],
   defaultQuota = 2
-): { students: Student[]; created: number; updated: number } {
+): {
+  students: Student[];
+  created: number;
+  updated: number;
+  sourceCounts: { manual: number; otomatis: number; kontakTersimpan: number; cbtPortal: number };
+} {
   const nextStudents = existingStudents.map((s) => ({ ...s }));
   let created = 0;
   let updated = 0;
+  const sourceCounts = { manual: 0, otomatis: 0, kontakTersimpan: 0, cbtPortal: 0 };
 
-  const norm = (val: unknown) => String(val ?? '').trim().toLowerCase();
-  const normWa = (val: unknown) => String(val ?? '').replace(/[^0-9]/g, '');
+  const norm = (val: unknown) => String(val ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const normPhoneForCompare = (val: unknown) => normalizeIndonesianPhone(String(val ?? ''));
+  const isGenericPlaceholder = (val: string, placeholders: string[]) => {
+    const clean = val.trim().toLowerCase();
+    return (
+      !clean ||
+      clean === '-' ||
+      clean.startsWith('peserta wa ') ||
+      placeholders.some((p) => clean === p)
+    );
+  };
+  const pickNonEmpty = (
+    incomingVal: unknown,
+    existingVal: string,
+    placeholders: string[],
+    uppercase = false
+  ): string => {
+    const raw = String(incomingVal ?? '').trim();
+    const candidate = uppercase ? raw.toUpperCase() : raw;
+    if (!candidate) return existingVal;
+    if (
+      existingVal &&
+      !isGenericPlaceholder(existingVal, placeholders) &&
+      isGenericPlaceholder(candidate, placeholders)
+    ) {
+      return existingVal;
+    }
+    return candidate;
+  };
 
   for (const raw of incoming) {
-    if (!raw || typeof raw !== 'object') continue;
-    const item = raw as Record<string, unknown>;
+    if (!raw || (typeof raw !== 'object' && typeof raw !== 'string')) continue;
 
-    const idPeserta = String(item['idPeserta'] || item['idSiswa'] || '').trim();
-    const tokenAkses = String(item['tokenAkses'] || '').trim().toUpperCase();
-    const namaSiswa = String(item['namaSiswa'] || item['namaAnak'] || '').trim().toUpperCase();
-    const nomorWa = normWa(item['nomorWa'] || item['noWa']);
+    // Normalize both raw payloads & formatted saved contacts without losing any fields
+    const rawObj = typeof raw === 'object' ? (raw as Record<string, unknown>) : null;
+    const parsed: NormalizedBotParticipant | null = parseFormattedSavedContact(raw, 'OTOMATIS');
+    if (!parsed) continue;
 
-    if (!namaSiswa && !idPeserta && !tokenAkses) continue;
+    const item: Record<string, unknown> = {
+      ...(rawObj || {}),
+      ...parsed,
+    };
+
+    const idPeserta = String(parsed.idPeserta || parsed.idSiswa || '').trim();
+    const tokenAkses = String(parsed.tokenAkses || '').trim().toUpperCase();
+    const namaSiswa = String(parsed.namaSiswa || parsed.namaAnak || '').trim().toUpperCase();
+    const nomorWa = parsed.noWa || extractPhoneFromAnyField(item['nomorWa'] || item['noWa']);
+    const incomingPhoneCompare = normPhoneForCompare(nomorWa);
+
+    if (!namaSiswa && !idPeserta && !tokenAkses && !nomorWa) continue;
+
+    if (parsed.sumberDaftar === 'MANUAL') sourceCounts.manual++;
+    else if (parsed.sumberDaftar === 'KONTAK_TERSIMPAN') sourceCounts.kontakTersimpan++;
+    else if (parsed.sumberDaftar === 'CBT_PORTAL') sourceCounts.cbtPortal++;
+    else sourceCounts.otomatis++;
 
     const matchIdx = nextStudents.findIndex((s) => {
       if (idPeserta && s.idSiswa === idPeserta) return true;
       if (tokenAkses && s.tokenAkses.toUpperCase() === tokenAkses) return true;
-      if (namaSiswa && nomorWa && norm(s.namaAnak) === norm(namaSiswa) && normWa(s.noWa) === nomorWa) {
+      const existingPhoneCompare = normPhoneForCompare(s.noWa);
+      if (
+        namaSiswa &&
+        incomingPhoneCompare &&
+        existingPhoneCompare &&
+        norm(s.namaAnak) === norm(namaSiswa) &&
+        existingPhoneCompare === incomingPhoneCompare
+      ) {
         return true;
+      }
+      // If a formatted saved contact has only phone + generic placeholder name, avoid duplicating an already-registered student with the exact same phone if only 1 student has that phone
+      if (
+        parsed.sumberDaftar === 'KONTAK_TERSIMPAN' &&
+        incomingPhoneCompare &&
+        existingPhoneCompare === incomingPhoneCompare &&
+        isGenericPlaceholder(namaSiswa, ['peserta baru'])
+      ) {
+        return true;
+      }
+      // If an exam-taker record has no phone or token yet, match by exact name + school so re-syncing never duplicates
+      if (!incomingPhoneCompare && !tokenAkses && namaSiswa && norm(s.namaAnak) === norm(namaSiswa)) {
+        const incSchool = norm(parsed.namaSekolah || parsed.sekolah || '');
+        if (!incSchool || incSchool === 'sekolah peserta' || norm(s.namaSekolah) === incSchool) {
+          return true;
+        }
       }
       return false;
     });
 
-    const statusStr = String(item['statusTiketFinal'] || item['statusPendaftaran'] || '').toUpperCase();
-    const isFinalLunas = statusStr.includes('LUNAS') || statusStr === 'AKTIF_LUNAS';
+    const resolvedStatus = resolveExternalFinalTicketStatus(item);
+    const incomingPredikat = String(
+      parsed.predikatJuaraFinal || item['predikatJuaraFinal'] || item['predikatJuara'] || ''
+    ).trim();
 
     if (matchIdx >= 0) {
       const cur = nextStudents[matchIdx];
-      nextStudents[matchIdx] = {
-        ...cur,
-        namaAnak: namaSiswa || cur.namaAnak,
-        namaWali: String(item['namaWali'] || cur.namaWali).trim().toUpperCase(),
-        noWa: nomorWa || cur.noWa,
-        namaSekolah: String(item['sekolah'] || item['namaSekolah'] || cur.namaSekolah).trim(),
-        kategoriKelas: String(item['jenjangKelas'] || item['kategoriKelas'] || cur.kategoriKelas).trim(),
-        pilihanMapel: String(item['bidang'] || item['pilihanMapel'] || cur.pilihanMapel).trim(),
-        kota: String(item['kota'] || cur.kota || 'INDONESIA').trim().toUpperCase(),
-        alamat: String(item['alamat'] || cur.alamat || '').trim(),
-        statusTiketFinal: statusStr
-          ? isFinalLunas
-            ? 'AKTIF_LUNAS'
-            : cur.statusTiketFinal
-          : cur.statusTiketFinal,
-      };
-      updated++;
+      const nextNamaAnak = pickNonEmpty(namaSiswa, cur.namaAnak, ['peserta baru'], true);
+      const nextNamaWali = pickNonEmpty(parsed.namaWali, cur.namaWali, ['wali peserta'], true);
+      const nextNoWa = nomorWa || cur.noWa;
+      const nextEmail = pickNonEmpty(parsed.emailWali, cur.emailWali || '', []);
+      const nextSekolah = pickNonEmpty(
+        parsed.namaSekolah || parsed.sekolah,
+        cur.namaSekolah,
+        ['sekolah peserta']
+      );
+      const nextKategori = parsed._hasExplicitKategori
+        ? pickNonEmpty(parsed.kategoriKelas || parsed.jenjangKelas, cur.kategoriKelas, [])
+        : cur.kategoriKelas;
+      const nextMapel = mergeStudentSubjectsNonDestructive(
+        cur.pilihanMapel,
+        parsed.pilihanMapel || parsed.bidang,
+        parsed._hasExplicitMapel === true
+      );
+      const nextKota = pickNonEmpty(parsed.kota, cur.kota || 'INDONESIA', ['indonesia'], true);
+      const nextAlamat = pickNonEmpty(parsed.alamat, cur.alamat || '', []);
+      const nextNisn = pickNonEmpty(parsed.nisn, cur.nisn || '', []);
+      const nextStatus = resolvedStatus ?? cur.statusTiketFinal;
+      const nextSumber = cur.sumberDaftar || parsed.sumberDaftar;
+      const nextCatatan = parsed.catatanKontak || cur.catatanKontak;
+      const nextPredikat = incomingPredikat || cur.predikatJuara;
+
+      const changed =
+        nextNamaAnak !== cur.namaAnak ||
+        nextNamaWali !== cur.namaWali ||
+        nextNoWa !== cur.noWa ||
+        nextEmail !== (cur.emailWali || '') ||
+        nextSekolah !== cur.namaSekolah ||
+        nextKategori !== cur.kategoriKelas ||
+        nextMapel !== cur.pilihanMapel ||
+        nextKota !== (cur.kota || 'INDONESIA') ||
+        nextAlamat !== (cur.alamat || '') ||
+        nextNisn !== (cur.nisn || '') ||
+        nextStatus !== cur.statusTiketFinal ||
+        nextSumber !== cur.sumberDaftar ||
+        (nextPredikat && nextPredikat !== cur.predikatJuara) ||
+        (nextCatatan && nextCatatan !== cur.catatanKontak);
+
+      if (changed) {
+        let updatedStudent: Student = {
+          ...cur,
+          namaAnak: nextNamaAnak,
+          namaWali: nextNamaWali,
+          noWa: nextNoWa,
+          emailWali: nextEmail,
+          namaSekolah: nextSekolah,
+          kategoriKelas: nextKategori,
+          pilihanMapel: nextMapel,
+          kota: nextKota,
+          alamat: nextAlamat,
+          ...(nextNisn ? { nisn: nextNisn } : {}),
+          statusTiketFinal: nextStatus,
+          ...(nextPredikat ? { predikatJuara: nextPredikat } : {}),
+          sumberDaftar: nextSumber,
+          ...(nextCatatan ? { catatanKontak: nextCatatan } : {}),
+        };
+        if (resolvedStatus) {
+          updatedStudent = applyFinalTicketStatusForSubject(updatedStudent, resolvedStatus);
+        }
+        nextStudents[matchIdx] = ensureStudentPerMapelMaps(updatedStudent);
+        updated++;
+      }
     } else {
       const generatedToken =
         tokenAkses ||
         `OSN-EXT${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
-      const newStudent: Student = {
+      const ts =
+        parsed.waktuDaftar ||
+        parsed.timestampDaftar ||
+        new Date().toISOString().replace('T', ' ').slice(0, 19);
+      const baseStudent: Student = {
         idSiswa: idPeserta || `EXT-${Date.now().toString().slice(-6)}-${created + 1}`,
-        timestampDaftar: String(item['waktuDaftar'] || item['timestampDaftar'] || new Date().toISOString().replace('T', ' ').slice(0, 19)),
-        emailWali: String(item['emailWali'] || ''),
-        namaWali: String(item['namaWali'] || 'WALI PESERTA').trim().toUpperCase(),
+        timestampDaftar: ts,
+        registeredAt: ts,
+        waktuDaftar: ts,
+        emailWali: parsed.emailWali || '',
+        namaWali: (parsed.namaWali || 'WALI PESERTA').trim().toUpperCase(),
         noWa: nomorWa || '',
         namaAnak: namaSiswa || 'PESERTA BARU',
-        namaSekolah: String(item['sekolah'] || item['namaSekolah'] || 'Sekolah Peserta').trim(),
-        alamat: String(item['alamat'] || '').trim(),
-        kota: String(item['kota'] || 'INDONESIA').trim().toUpperCase(),
-        kategoriKelas: String(item['jenjangKelas'] || item['kategoriKelas'] || 'KATEGORI B (SD/MI)').trim(),
-        pilihanMapel: String(item['bidang'] || item['pilihanMapel'] || 'Matematika').trim(),
+        namaSekolah: (parsed.namaSekolah || parsed.sekolah || 'Sekolah Peserta').trim(),
+        alamat: (parsed.alamat || '').trim(),
+        kota: (parsed.kota || 'INDONESIA').trim().toUpperCase(),
+        kategoriKelas: (parsed.kategoriKelas || parsed.jenjangKelas || 'KATEGORI B (SD/MI)').trim(),
+        pilihanMapel: (parsed.pilihanMapel || parsed.bidang || 'Matematika').trim(),
         tokenAkses: generatedToken,
-        kuotaTerpakai: Number(item['kuotaTerpakai']) || 0,
-        batasKuota: Number(item['batasKuota']) || defaultQuota,
-        statusTiketFinal: isFinalLunas ? 'AKTIF_LUNAS' : 'TERKUNCI',
+        kuotaTerpakai: Number(parsed.kuotaTerpakai) || 0,
+        batasKuota: Number(parsed.batasKuota) || defaultQuota,
+        statusTiketFinal: resolvedStatus ?? 'TERKUNCI',
+        ...(parsed.nisn ? { nisn: parsed.nisn } : {}),
+        ...(parsed.tiketFinalPerMapel ? { tiketFinalPerMapel: parsed.tiketFinalPerMapel } : {}),
+        ...(incomingPredikat ? { predikatJuara: incomingPredikat } : {}),
+        sumberDaftar: parsed.sumberDaftar,
+        ...(parsed.catatanKontak ? { catatanKontak: parsed.catatanKontak } : {}),
       };
-      nextStudents.unshift(newStudent);
+      nextStudents.unshift(ensureStudentPerMapelMaps(baseStudent));
       created++;
     }
   }
 
-  return { students: nextStudents, created, updated };
+  return { students: normalizeStudentRowIndices(nextStudents), created, updated, sourceCounts };
 }
 
 export function mergeIncomingInfoItems(
@@ -576,18 +897,19 @@ export function mergeIncomingInfoItems(
 }
 
 export function normalizeInboundHandoverPayload(rawBody: unknown): NormalizedHandoverPayload {
-  if (Array.isArray(rawBody)) {
+  // Always extract ALL participant collections (manual, automated, formatted saved contacts, plain text, vCard)
+  const extracted = extractAllBotParticipantsFromPayload(rawBody);
+  // Extract ALL exam results & examined participants (including inline scores & stage-specific result arrays)
+  const allResults = extractAllExamResultsFromPayload(rawBody);
+  // Guarantee EVERY exam-taker is also represented as a registered participant (without exception)
+  const synthesizedFromResults = synthesizeParticipantsFromExamResults(allResults);
+  const combinedParticipants: unknown[] = [...extracted.participants, ...synthesizedFromResults];
+
+  if (typeof rawBody === 'string' || Array.isArray(rawBody) || !rawBody || typeof rawBody !== 'object') {
     return {
-      participants: rawBody,
-      results: [],
-      questions: [],
-      infoItems: [],
-    };
-  }
-  if (!rawBody || typeof rawBody !== 'object') {
-    return {
-      participants: [],
-      results: [],
+      participants: combinedParticipants,
+      sourceCounts: extracted.sourceCounts,
+      results: allResults,
       questions: [],
       infoItems: [],
     };
@@ -605,32 +927,6 @@ export function normalizeInboundHandoverPayload(rawBody: unknown): NormalizedHan
     }
     return [];
   };
-
-  let participants = pickArray(
-    root['participants'],
-    root['students'],
-    root['peserta'],
-    nested?.['participants'],
-    nested?.['students'],
-    nested?.['peserta']
-  );
-
-  // Support single-participant webhook push object
-  if (
-    participants.length === 0 &&
-    (root['namaSiswa'] || root['namaAnak'] || root['idPeserta'] || root['tokenAkses'])
-  ) {
-    participants = [root];
-  }
-
-  const results = pickArray(
-    root['results'],
-    root['examResults'],
-    root['hasilUjian'],
-    nested?.['results'],
-    nested?.['examResults'],
-    nested?.['hasilUjian']
-  );
 
   const questions = pickArray(
     root['questions'],
@@ -662,14 +958,22 @@ export function normalizeInboundHandoverPayload(rawBody: unknown): NormalizedHan
   };
 
   return {
-    participants,
-    results,
+    participants: combinedParticipants,
+    sourceCounts: extracted.sourceCounts,
+    results: allResults,
     questions,
     infoItems,
     schedules: pickObj(root['schedules'], root['jadwal'], nested?.['schedules'], nested?.['jadwal']),
     publicConfig: pickObj(root['publicConfig'], nested?.['publicConfig']),
     config: pickObj(root['config'], nested?.['config']),
   };
+}
+
+function toComparableTimestampMs(value: unknown): number {
+  const s = String(value ?? '').trim();
+  if (!s) return NaN;
+  const parsed = Date.parse(s.includes(' ') && !s.includes('T') ? s.replace(' ', 'T') : s);
+  return Number.isFinite(parsed) ? parsed : NaN;
 }
 
 export function mergeIncomingResults(
@@ -681,71 +985,130 @@ export function mergeIncomingResults(
   let updated = 0;
   const TOTAL_SOAL_TAMPIL = 20;
 
+  let maxRowIndex = next.reduce((max, r) => Math.max(max, Number(r.rowIndex) || 1), 1);
+
   for (const raw of incoming) {
     if (!raw || typeof raw !== 'object') continue;
     const item = raw as Record<string, unknown>;
     const tokenAkses = String(item['tokenAkses'] || item['token'] || '').trim().toUpperCase();
-    const namaAnak = String(item['namaAnak'] || item['namaSiswa'] || '').trim().toUpperCase();
+    const namaAnak = String(item['namaAnak'] || item['namaSiswa'] || item['nama'] || item['fullName'] || '').trim().toUpperCase();
     if (!tokenAkses && !namaAnak) continue;
 
-    const idHasil = String(item['idHasil'] || item['id'] || '').trim();
-    const jenisUjian = String(item['jenisUjian'] || item['babak'] || 'Babak Penyisihan').trim();
-    const mataPelajaran = String(item['mataPelajaran'] || item['mapel'] || item['bidang'] || 'Matematika').trim();
-    const timestamp = String(item['timestamp'] || item['waktuSelesai'] || new Date().toISOString()).trim();
+    const idHasil = String(item['idHasil'] || item['resultId'] || item['id'] || '').trim();
+    const jenisUjian = normalizeStageLabel(item['jenisUjian'] || item['babak'] || item['stage'] || 'Babak Penyisihan');
+    const rawMapel = String(item['mataPelajaran'] || item['mapel'] || item['bidang'] || item['subject'] || 'Matematika').trim();
+    const mataPelajaran = canonicalizeSubjectKey(rawMapel);
+    const incomingTimestamp = String(
+      item['timestamp'] || item['waktuSelesai'] || item['submittedAt'] || item['createdAt'] || ''
+    ).trim();
+    const timestamp = incomingTimestamp || new Date().toISOString();
 
-    const rawBenar = Number(item['totalBenar']);
-    const hasBenar = Number.isFinite(rawBenar);
-    const totalBenar = hasBenar ? Math.min(Math.max(rawBenar, 0), TOTAL_SOAL_TAMPIL) : 0;
-    const rawSalah = Number(item['totalSalah']);
+    const rawBenarVal = item['totalBenar'] ?? item['benar'] ?? item['correct'];
+    const hasBenar = rawBenarVal !== undefined && rawBenarVal !== null && String(rawBenarVal).trim() !== '' && Number.isFinite(Number(rawBenarVal));
+    const totalBenar = hasBenar ? Math.min(Math.max(Number(rawBenarVal), 0), TOTAL_SOAL_TAMPIL) : 0;
+
+    const rawSalahVal = item['totalSalah'] ?? item['salah'] ?? item['wrong'];
+    const hasSalah = rawSalahVal !== undefined && rawSalahVal !== null && String(rawSalahVal).trim() !== '' && Number.isFinite(Number(rawSalahVal));
     const totalSalah = hasBenar
-      ? Number.isFinite(rawSalah) && totalBenar + rawSalah === TOTAL_SOAL_TAMPIL
-        ? rawSalah
+      ? hasSalah && totalBenar + Number(rawSalahVal) === TOTAL_SOAL_TAMPIL
+        ? Number(rawSalahVal)
         : TOTAL_SOAL_TAMPIL - totalBenar
-      : 0;
-    const rawNilai = Number(item['nilaiAkhir'] ?? item['skor']);
-    const nilaiAkhir = Number.isFinite(rawNilai)
-      ? Math.min(100, Math.max(0, Math.round(rawNilai)))
-      : Math.round((totalBenar / TOTAL_SOAL_TAMPIL) * 100);
+      : hasSalah
+        ? Math.max(0, Number(rawSalahVal))
+        : 0;
 
+    const rawNilaiVal = item['nilaiAkhir'] ?? item['nilai'] ?? item['skor'] ?? item['score'];
+    const hasNilai = rawNilaiVal !== undefined && rawNilaiVal !== null && String(rawNilaiVal).trim() !== '' && Number.isFinite(Number(rawNilaiVal));
+    const incomingNilai = hasNilai
+      ? Math.min(100, Math.max(0, Math.round(Number(rawNilaiVal))))
+      : hasBenar
+        ? Math.round((totalBenar / TOTAL_SOAL_TAMPIL) * 100)
+        : 0;
+
+    const incomingTsMs = toComparableTimestampMs(incomingTimestamp);
     const matchIdx = next.findIndex((r) => {
       if (idHasil && r.idHasil === idHasil) return true;
-      return (
-        tokenAkses !== '' &&
-        r.tokenAkses.toUpperCase() === tokenAkses &&
+      const sameStageAndSubj =
         r.jenisUjian.toLowerCase() === jenisUjian.toLowerCase() &&
-        r.mataPelajaran.toLowerCase() === mataPelajaran.toLowerCase() &&
-        r.timestamp === timestamp
-      );
+        canonicalizeSubjectKey(r.mataPelajaran).toLowerCase() === mataPelajaran.toLowerCase();
+      if (!sameStageAndSubj) return false;
+
+      const tokenMatches = Boolean(tokenAkses && tokenAkses !== '-' && r.tokenAkses.toUpperCase() === tokenAkses);
+      const nameMatches = Boolean(namaAnak && r.namaAnak.trim().toUpperCase() === namaAnak);
+      if (!tokenMatches && !nameMatches) return false;
+
+      if (r.timestamp === timestamp) return true;
+      if (incomingTimestamp && Number.isFinite(incomingTsMs)) {
+        const curTsMs = toComparableTimestampMs(r.timestamp);
+        if (Number.isFinite(curTsMs) && Math.abs(curTsMs - incomingTsMs) <= 2000) return true;
+      }
+      // If no explicit timestamp came from an inline participant score, deduplicate by (student + stage + mapel + same score)
+      if (!incomingTimestamp && r.nilaiAkhir === incomingNilai) return true;
+      return false;
     });
 
     if (matchIdx >= 0) {
       const cur = next[matchIdx];
-      next[matchIdx] = {
-        ...cur,
-        namaAnak: namaAnak || cur.namaAnak,
-        namaSekolah: String(item['namaSekolah'] || item['sekolah'] || cur.namaSekolah).trim(),
-        kota: String(item['kota'] || cur.kota || 'INDONESIA').trim().toUpperCase(),
-        kategoriKelas: String(item['kategoriKelas'] || item['jenjangKelas'] || cur.kategoriKelas).trim(),
-        nilaiAkhir,
-        totalBenar: hasBenar ? totalBenar : cur.totalBenar,
-        totalSalah: hasBenar ? totalSalah : cur.totalSalah,
-        waktuDetik: Number.isFinite(Number(item['waktuDetik'])) ? Number(item['waktuDetik']) : cur.waktuDetik,
-        pelanggaranTab: Number.isFinite(Number(item['pelanggaranTab'])) ? Number(item['pelanggaranTab']) : cur.pelanggaranTab,
-      };
-      updated++;
+      const nextNilaiAkhir = hasNilai || hasBenar ? incomingNilai : cur.nilaiAkhir;
+      const nextBenar = hasBenar ? totalBenar : cur.totalBenar;
+      const nextSalah = hasBenar || hasSalah ? totalSalah : cur.totalSalah;
+      const nextNama = namaAnak || cur.namaAnak;
+      const rawSekolah = String(item['namaSekolah'] || item['sekolah'] || '').trim();
+      const nextSekolah = rawSekolah && rawSekolah.toLowerCase() !== 'sekolah peserta' ? rawSekolah : cur.namaSekolah;
+      const rawKota = String(item['kota'] || '').trim().toUpperCase();
+      const nextKota = rawKota && (rawKota !== 'INDONESIA' || !cur.kota) ? rawKota : (cur.kota || 'INDONESIA');
+      const rawKat = String(item['kategoriKelas'] || item['jenjangKelas'] || '').trim();
+      const nextKat = rawKat || cur.kategoriKelas;
+      const rawDur = item['waktuDetik'];
+      const hasDur = rawDur !== undefined && rawDur !== null && String(rawDur).trim() !== '' && Number.isFinite(Number(rawDur));
+      const nextDur = hasDur ? Number(rawDur) : cur.waktuDetik;
+      const rawPel = item['pelanggaranTab'];
+      const hasPel = rawPel !== undefined && rawPel !== null && String(rawPel).trim() !== '' && Number.isFinite(Number(rawPel));
+      const nextPel = hasPel ? Number(rawPel) : cur.pelanggaranTab;
+
+      const changed =
+        nextNama !== cur.namaAnak ||
+        nextSekolah !== cur.namaSekolah ||
+        nextKota !== (cur.kota || 'INDONESIA') ||
+        nextKat !== cur.kategoriKelas ||
+        nextNilaiAkhir !== cur.nilaiAkhir ||
+        nextBenar !== cur.totalBenar ||
+        nextSalah !== cur.totalSalah ||
+        nextDur !== cur.waktuDetik ||
+        nextPel !== cur.pelanggaranTab;
+
+      if (changed) {
+        next[matchIdx] = {
+          ...cur,
+          namaAnak: nextNama,
+          namaSekolah: nextSekolah,
+          kota: nextKota,
+          kategoriKelas: nextKat,
+          nilaiAkhir: nextNilaiAkhir,
+          totalBenar: nextBenar,
+          totalSalah: nextSalah,
+          waktuDetik: nextDur,
+          pelanggaranTab: nextPel,
+        };
+        updated++;
+      }
     } else {
+      const rawKat = String(item['kategoriKelas'] || item['jenjangKelas'] || item['kategori'] || item['jenjang'] || '').trim();
+      const rawSekolahNew = String(item['namaSekolah'] || item['sekolah'] || item['asalSekolah'] || item['school'] || 'Sekolah Peserta').trim();
+      const resolvedKatNew = detectCategoryFromText(rawKat) || detectCategoryFromText(rawSekolahNew) || rawKat || 'KATEGORI B (SD/MI)';
+      maxRowIndex += 1;
       next.unshift({
         idHasil: idHasil || `RES-EXT-${Date.now().toString().slice(-6)}-${created + 1}`,
-        rowIndex: next.length + 2,
+        rowIndex: maxRowIndex,
         timestamp,
         tokenAkses: tokenAkses || '-',
         namaAnak: namaAnak || 'PESERTA',
-        namaSekolah: String(item['namaSekolah'] || item['sekolah'] || 'Sekolah Peserta').trim(),
+        namaSekolah: rawSekolahNew,
         kota: String(item['kota'] || 'INDONESIA').trim().toUpperCase(),
-        kategoriKelas: String(item['kategoriKelas'] || item['jenjangKelas'] || 'KATEGORI B (SD/MI)').trim(),
+        kategoriKelas: resolvedKatNew,
         jenisUjian,
         mataPelajaran,
-        nilaiAkhir,
+        nilaiAkhir: incomingNilai,
         totalBenar,
         totalSalah,
         waktuDetik: Number.isFinite(Number(item['waktuDetik'])) ? Number(item['waktuDetik']) : 0,

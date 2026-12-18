@@ -1,16 +1,21 @@
 import fs from 'node:fs';
-import path from 'node:path';
 import { GoogleGenAI } from '@google/genai';
 import {
+  CANONICAL_CBT_DOMAIN,
   ExternalExportPayload,
   ExternalInfoItem,
   ExternalSyncSettings,
+  type ParticipantRegistrationSource,
   SOURCE_APP_ID,
   TARGET_APP_ID,
   TARGET_APP_NAME,
+  buildCanonicalCbtEndpoints,
+  buildExaminedSummary,
   buildExternalExportPayload,
   buildExternalInfoItems,
+  buildSyncedSourceBreakdown,
   mapStudentsToExternalParticipants,
+  mapUnexaminedParticipantsForBot,
   mergeIncomingExternalParticipants,
   mergeIncomingInfoItems,
   mergeIncomingQuestions,
@@ -19,8 +24,20 @@ import {
   normalizeExternalSyncUrl,
   normalizeInboundHandoverPayload,
   sanitizeResultsForExternalSync,
+  syncStudentExamUsageFromResults,
 } from './sync-mapper';
 import { externalSyncClient } from './external-sync';
+import {
+  loadPersistedSnapshotSafe,
+  mergePersistedConfigNonDestructive,
+  mergePersistedExternalSyncSettingsNonDestructive,
+  resolveStoreFilePaths,
+  writeStoreAtomicWithBackup,
+} from './persistence-utils';
+import {
+  buildFullBackupPayload,
+  parseAndValidateBackupPayload,
+} from './backup-restore-utils';
 import { OFFICIAL_PDF_QUESTIONS } from './official-questions';
 import {
   deduplicateQuestions,
@@ -32,12 +49,83 @@ import {
   upsertQuestionNoDuplicate,
 } from './question-bank-utils';
 import {
-  buildFictitiousOutcomePlan,
   findStudentByNameAndPhone,
+  generateUniqueFictitiousBatch,
   normalizeIndonesianPhone,
+  removeFictitiousRecordsOnly,
 } from './student-login-and-fictitious-utils';
+import {
+  applyBulkFinalTicketUpdate,
+  applyManualFinalTicketToggle,
+  findStudentIndexByTarget,
+  normalizeFinalTicketStatus,
+  normalizeStudentRowIndices,
+  resolveExternalFinalTicketStatus,
+  syncResultsFinalTicketStatus,
+  type StudentTargetInput,
+} from './final-ticket-utils';
+import {
+  PUSPRESNAS_APP_ID,
+  PUSPRESNAS_APP_NAME,
+  PUSPRESNAS_APP_URL,
+  type PuspresnasSyncSettings,
+  buildExternalCertificates,
+  derivePuspresnasUrlsFromBase,
+  filterExternalCertificates,
+  getDefaultPuspresnasSettings,
+  normalizePuspresnasSettingsUpdate,
+} from './puspresnas-sync-utils';
+import {
+  getAllClosingBonusesForAdmin,
+  getClosingBonusesForStatus,
+} from './closing-bonus-utils';
+import {
+  type ContactExamStageFilter,
+  buildContactNumbersTxtExport,
+  buildStudentCompletedStagesMap,
+  doesStudentMatchExamStageFilter,
+  formatPhoneWithCountryCode,
+} from '../app/utils/contact-export';
+import {
+  type PuspresnasDocType,
+  generatePersonalizedLaporanAnalisisPdf,
+  generatePersonalizedSuratKeteranganPdf,
+} from './puspresnas-doc-utils';
+import {
+  buildTombstoneKeysForStudent,
+  deleteSingleStudentAuthoritative,
+  deleteStudentsBulkAuthoritative,
+  filterIncomingAgainstDeletedTombstones,
+  syncResultsWithStudentsAuthoritative,
+} from './student-sync-and-delete-utils';
+import {
+  applyFinalTicketStatusForSubject,
+  canonicalizeSubjectKey,
+  getFinalTicketStatusForSubject,
+  getQuotaMapForStudent,
+  getUsedQuotaForSubject,
+  incrementQuotaForSubject,
+  parseStudentSubjects,
+  resetQuotaForStudent,
+} from './subject-policy-utils';
+
+import {
+  OFFICIAL_REKAP_MASTER_VERSION,
+  cloneRekapMasterInfoItemsSeed,
+  cloneRekapMasterResultsSeed,
+  cloneRekapMasterStudentsSeed,
+} from './rekap-master-seed';
+import { mergeRekapMasterSnapshotNonDestructive } from './rekap-master-merge';
+import {
+  applyEditableResultPatch,
+  areSameParticipant,
+  deduplicateStudentsAndRemapResults,
+  mergeDuplicateStudentGroup,
+  type EditableResultPatch,
+} from './student-dedup-utils';
 
 const OFFICIAL_BANK_VERSION = 'atma-2026-v5';
+const OFFICIAL_STUDENT_ROSTER_VERSION = OFFICIAL_REKAP_MASTER_VERSION;
 
 export interface Question {
   idSoal: string;
@@ -76,8 +164,18 @@ export interface Student {
   tokenAkses: string;
   kuotaTerpakai: number;
   batasKuota: number;
+  kuotaPerMapel?: Record<string, number>;
   statusTiketFinal: 'AKTIF_LUNAS' | 'TERKUNCI';
+  tiketFinalPerMapel?: Record<string, 'AKTIF_LUNAS' | 'TERKUNCI'>;
+  nisn?: string;
   rowIndex?: number;
+  jenisUjian?: string;
+  mataPelajaran?: string;
+  predikatJuara?: string;
+  predikatJuaraAdmin?: string;
+  isFictitious?: boolean;
+  sumberDaftar?: ParticipantRegistrationSource;
+  catatanKontak?: string;
 }
 
 export interface ExamResult {
@@ -100,6 +198,9 @@ export interface ExamResult {
   namaWali?: string;
   noWa?: string;
   statusTiketFinal?: string;
+  predikatJuara?: string;
+  predikatJuaraAdmin?: string;
+  isFictitious?: boolean;
 }
 
 export interface SystemConfig {
@@ -239,161 +340,9 @@ export const INITIAL_QUESTIONS: Question[] = [
   }
 ];
 
-export const INITIAL_STUDENTS: Student[] = [
-  {
-    idSiswa: 'STU-0001',
-    timestampDaftar: '2026-10-20 08:30:00',
-    emailWali: 'budi@email.com',
-    namaWali: 'BUDI SANTOSO',
-    noWa: '6281234567801',
-    namaAnak: 'AHMAD FAUZAN',
-    namaSekolah: 'SDN 1 Nusantara',
-    alamat: 'Jl. Pemuda No. 10',
-    kota: 'SURABAYA',
-    kategoriKelas: 'KATEGORI B (SD/MI)',
-    pilihanMapel: 'Matematika, IPA',
-    tokenAkses: 'OSN-2026A1',
-    kuotaTerpakai: 0,
-    batasKuota: 2,
-    statusTiketFinal: 'AKTIF_LUNAS',
-    rowIndex: 2
-  },
-  {
-    idSiswa: 'STU-0002',
-    timestampDaftar: '2026-10-20 09:15:00',
-    emailWali: 'hendra@email.com',
-    namaWali: 'HENDRA WIJAYA',
-    noWa: '6281234567802',
-    namaAnak: 'BUNGA CITRA LESTARI',
-    namaSekolah: 'SMPN 2 Prestasi',
-    alamat: 'Jl. Ijen No. 5',
-    kota: 'MALANG',
-    kategoriKelas: 'KATEGORI C (SMP/MTs)',
-    pilihanMapel: 'Bahasa Inggris, Bahasa Indonesia',
-    tokenAkses: 'OSN-2026B2',
-    kuotaTerpakai: 0,
-    batasKuota: 2,
-    statusTiketFinal: 'TERKUNCI',
-    rowIndex: 3
-  },
-  {
-    idSiswa: 'STU-0003',
-    timestampDaftar: '2026-10-20 10:00:00',
-    emailWali: 'siti@email.com',
-    namaWali: 'SITI AMINAH',
-    noWa: '6281234567803',
-    namaAnak: 'CAHYA PRATAMA',
-    namaSekolah: 'TK Tunas Bangsa',
-    alamat: 'Perum Griya Asri',
-    kota: 'SIDOARJO',
-    kategoriKelas: 'KATEGORI A (PAUD/TK)',
-    pilihanMapel: 'Matematika',
-    tokenAkses: 'OSN-2026C3',
-    kuotaTerpakai: 0,
-    batasKuota: 2,
-    statusTiketFinal: 'TERKUNCI',
-    rowIndex: 4
-  },
-  {
-    idSiswa: 'STU-0004',
-    timestampDaftar: '2026-10-20 11:20:00',
-    emailWali: 'rahmat@email.com',
-    namaWali: 'RAHMAT HIDAYAT',
-    noWa: '6281234567804',
-    namaAnak: 'DINDA KIRANA',
-    namaSekolah: 'MI Al-Hikmah',
-    alamat: 'Jl. Veteran No. 12',
-    kota: 'GRESIK',
-    kategoriKelas: 'KATEGORI B (SD/MI)',
-    pilihanMapel: 'IPA, Matematika',
-    tokenAkses: 'OSN-2026D4',
-    kuotaTerpakai: 0,
-    batasKuota: 2,
-    statusTiketFinal: 'AKTIF_LUNAS',
-    rowIndex: 5
-  },
-  {
-    idSiswa: 'STU-0005',
-    timestampDaftar: '2026-10-20 13:45:00',
-    emailWali: 'agus@email.com',
-    namaWali: 'AGUS SALIM',
-    noWa: '6281234567805',
-    namaAnak: 'EKO PRASETYO',
-    namaSekolah: 'MTs Negeri 1',
-    alamat: 'Jl. Asia Afrika',
-    kota: 'BANDUNG',
-    kategoriKelas: 'KATEGORI C (SMP/MTs)',
-    pilihanMapel: 'Matematika, Bahasa Inggris',
-    tokenAkses: 'OSN-2026E5',
-    kuotaTerpakai: 0,
-    batasKuota: 2,
-    statusTiketFinal: 'TERKUNCI',
-    rowIndex: 6
-  }
-];
+export const INITIAL_STUDENTS: Student[] = cloneRekapMasterStudentsSeed();
 
-export const INITIAL_RESULTS: ExamResult[] = [
-  {
-    idHasil: 'RES-88291024',
-    rowIndex: 2,
-    timestamp: '2026-10-21 14:10:00',
-    tokenAkses: 'OSN-2026A1',
-    namaAnak: 'AHMAD FAUZAN',
-    namaSekolah: 'SDN 1 Nusantara',
-    kota: 'SURABAYA',
-    kategoriKelas: 'KATEGORI B (SD/MI)',
-    jenisUjian: 'Babak Penyisihan',
-    mataPelajaran: 'Matematika',
-    nilaiAkhir: 95,
-    totalBenar: 19,
-    totalSalah: 1,
-    waktuDetik: 840,
-    pelanggaranTab: 0,
-    namaWali: 'BUDI SANTOSO',
-    noWa: '6281234567801',
-    statusTiketFinal: 'AKTIF_LUNAS'
-  },
-  {
-    idHasil: 'RES-88291035',
-    rowIndex: 3,
-    timestamp: '2026-10-21 15:20:00',
-    tokenAkses: 'OSN-2026D4',
-    namaAnak: 'DINDA KIRANA',
-    namaSekolah: 'MI Al-Hikmah',
-    kota: 'GRESIK',
-    kategoriKelas: 'KATEGORI B (SD/MI)',
-    jenisUjian: 'Babak Penyisihan',
-    mataPelajaran: 'IPA',
-    nilaiAkhir: 90,
-    totalBenar: 18,
-    totalSalah: 2,
-    waktuDetik: 915,
-    pelanggaranTab: 0,
-    namaWali: 'RAHMAT HIDAYAT',
-    noWa: '6281234567804',
-    statusTiketFinal: 'AKTIF_LUNAS'
-  },
-  {
-    idHasil: 'RES-88291048',
-    rowIndex: 4,
-    timestamp: '2026-10-21 16:05:00',
-    tokenAkses: 'OSN-2026B2',
-    namaAnak: 'BUNGA CITRA LESTARI',
-    namaSekolah: 'SMPN 2 Prestasi',
-    kota: 'MALANG',
-    kategoriKelas: 'KATEGORI C (SMP/MTs)',
-    jenisUjian: 'Simulasi Ujian',
-    mataPelajaran: 'Bahasa Inggris',
-    nilaiAkhir: 85,
-    totalBenar: 17,
-    totalSalah: 3,
-    waktuDetik: 760,
-    pelanggaranTab: 1,
-    namaWali: 'HENDRA WIJAYA',
-    noWa: '6281234567802',
-    statusTiketFinal: 'TERKUNCI'
-  }
-];
+export const INITIAL_RESULTS: ExamResult[] = cloneRekapMasterResultsSeed();
 
 export function fisherYatesShuffle<T>(array: T[]): T[] {
   const arr = [...array];
@@ -411,76 +360,202 @@ class CbtStorageService {
   private questions: Question[] = [...INITIAL_QUESTIONS];
   private students: Student[] = [...INITIAL_STUDENTS];
   private results: ExamResult[] = [...INITIAL_RESULTS];
-  private externalInfoItems: ExternalInfoItem[] = [];
+  private externalInfoItems: ExternalInfoItem[] = cloneRekapMasterInfoItemsSeed();
   private externalSyncSettings: ExternalSyncSettings = externalSyncClient.getDefaultSettings();
   private officialBankVersion = OFFICIAL_BANK_VERSION;
+  private studentRosterVersion = OFFICIAL_STUDENT_ROSTER_VERSION;
   private dataFilePath: string;
+  private backupFilePath: string;
+  private mirrorFilePaths: string[];
+  private autoSyncIntervalId: ReturnType<typeof setInterval> | null = null;
+  private isAutoPullInFlight = false;
+  private initializedFromExistingStore = false;
+  private lastKnownStoreMtimeMs = 0;
+  private deletedStudentKeys = new Set<string>();
 
   private db_initialized = true;
 
   constructor() {
-    this.dataFilePath = path.join(process.cwd(), '.cbt-store.json');
+    const resolved = resolveStoreFilePaths();
+    this.dataFilePath = resolved.primaryPath;
+    this.backupFilePath = resolved.backupPath;
+    this.mirrorFilePaths = resolved.mirrorPaths;
     this.loadFromFile();
+  }
+
+  private getFileMtimeMs(filePath: string): number {
+    try {
+      return fs.existsSync(filePath) ? fs.statSync(filePath).mtimeMs : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private parseSortableTimestampMs(val: unknown): number {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    const str = String(val || '').trim();
+    if (!str || str === '-') return 0;
+    const normalized = /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}/.test(str) ? str.replace(/\s+/, 'T') : str;
+    const ms = new Date(normalized).getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+
+  private normalizeResultRowIndicesList(list: ExamResult[]): ExamResult[] {
+    const used = new Set<number>();
+    let maxRow = 1;
+    for (const r of list) {
+      const idx = Number(r.rowIndex);
+      if (Number.isInteger(idx) && idx >= 2 && idx > maxRow) {
+        maxRow = idx;
+      }
+    }
+    return list.map(r => {
+      const idx = Number(r.rowIndex);
+      if (Number.isInteger(idx) && idx >= 2 && !used.has(idx)) {
+        used.add(idx);
+        return r;
+      }
+      maxRow += 1;
+      used.add(maxRow);
+      return { ...r, rowIndex: maxRow };
+    });
+  }
+
+  public reloadIfExternalFileChanged() {
+    const diskMtime = this.getFileMtimeMs(this.dataFilePath);
+    if (diskMtime > 0 && diskMtime > this.lastKnownStoreMtimeMs + 5) {
+      this.loadFromFile();
+    }
   }
 
   private loadFromFile() {
     try {
-      if (fs.existsSync(this.dataFilePath)) {
-        const raw = fs.readFileSync(this.dataFilePath, 'utf8');
-        const parsed = JSON.parse(raw);
-        if (parsed.config) {
-          this.config = {
-            ...DEFAULT_CONFIG,
-            ...parsed.config,
-            META_PIXEL_ID: parsed.config.META_PIXEL_ID || DEFAULT_CONFIG.META_PIXEL_ID,
-            REKENING_PEMBAYARAN: 'BCA 555-512-4926 A/N ATMA'
-          };
+      const snapshot = loadPersistedSnapshotSafe(
+        this.dataFilePath,
+        this.backupFilePath,
+        this.mirrorFilePaths
+      );
+      if (snapshot.ok) {
+        const parsed = snapshot.data;
+        const wasPreviouslyInitialized = parsed['db_initialized'] === true;
+        this.initializedFromExistingStore = wasPreviouslyInitialized;
+
+        if (parsed['config'] && typeof parsed['config'] === 'object') {
+          this.config = mergePersistedConfigNonDestructive(DEFAULT_CONFIG, parsed['config']);
         }
-        if (Array.isArray(parsed.questions) && parsed.questions.length > 0) this.questions = parsed.questions;
-        if (Array.isArray(parsed.students) && parsed.students.length > 0) this.students = parsed.students;
-        if (Array.isArray(parsed.externalInfoItems)) this.externalInfoItems = parsed.externalInfoItems;
-        if (parsed.externalSyncSettings && typeof parsed.externalSyncSettings === 'object') {
-          this.externalSyncSettings = {
-            ...externalSyncClient.getDefaultSettings(),
-            enabled: parsed.externalSyncSettings.enabled !== false,
-            allowCompanionFullAccess: parsed.externalSyncSettings.allowCompanionFullAccess !== false,
-            webhookUrl: parsed.externalSyncSettings.webhookUrl || externalSyncClient.getDefaultSettings().webhookUrl,
-            exportUrl: parsed.externalSyncSettings.exportUrl || externalSyncClient.getDefaultSettings().exportUrl,
-          };
+        if (
+          Array.isArray(parsed['questions']) &&
+          (parsed['questions'].length > 0 || wasPreviouslyInitialized)
+        ) {
+          this.questions = parsed['questions'] as Question[];
         }
-        if (Array.isArray(parsed.results)) {
+        if (
+          Array.isArray(parsed['students']) &&
+          (parsed['students'].length > 0 || wasPreviouslyInitialized)
+        ) {
+          this.students = parsed['students'] as Student[];
+        }
+        if (Array.isArray(parsed['externalInfoItems'])) {
+          this.externalInfoItems = parsed['externalInfoItems'] as ExternalInfoItem[];
+        }
+        if (parsed['externalSyncSettings'] && typeof parsed['externalSyncSettings'] === 'object') {
+          const defSettings = externalSyncClient.getDefaultSettings();
+          this.externalSyncSettings = mergePersistedExternalSyncSettingsNonDestructive(
+            defSettings,
+            parsed['externalSyncSettings']
+          );
+        }
+        if (Array.isArray(parsed['results'])) {
           const TOTAL_SOAL_TAMPIL = 20;
-          this.results = parsed.results.map((r: any) => {
+          this.results = (parsed['results'] as any[]).map((r: any) => {
+            const hasValidBenar = typeof r.totalBenar === 'number' && Number.isFinite(r.totalBenar);
+            const hasValidSalah = typeof r.totalSalah === 'number' && Number.isFinite(r.totalSalah);
+            const hasValidNilai = typeof r.nilaiAkhir === 'number' && Number.isFinite(r.nilaiAkhir);
+            if (hasValidBenar && hasValidSalah && hasValidNilai) {
+              return r as ExamResult;
+            }
             const benar = Math.min(Math.max(Number(r.totalBenar) || 0, 0), TOTAL_SOAL_TAMPIL);
-            const salah = (Number(r.totalSalah) > TOTAL_SOAL_TAMPIL || (benar + Number(r.totalSalah) !== TOTAL_SOAL_TAMPIL))
-              ? (TOTAL_SOAL_TAMPIL - benar)
-              : Number(r.totalSalah);
+            const salah =
+              Number(r.totalSalah) > TOTAL_SOAL_TAMPIL || benar + Number(r.totalSalah) !== TOTAL_SOAL_TAMPIL
+                ? TOTAL_SOAL_TAMPIL - benar
+                : Number(r.totalSalah);
             return {
               ...r,
               totalBenar: benar,
               totalSalah: salah,
-              nilaiAkhir: Math.round((benar / TOTAL_SOAL_TAMPIL) * 100)
+              nilaiAkhir: Math.round((benar / TOTAL_SOAL_TAMPIL) * 100),
             };
           });
         }
-        if (parsed.officialBankVersion !== OFFICIAL_BANK_VERSION) {
+
+        if (Array.isArray(parsed['deletedStudentKeys'])) {
+          this.deletedStudentKeys = new Set(
+            (parsed['deletedStudentKeys'] as unknown[])
+              .map((k) => String(k || '').trim())
+              .filter(Boolean)
+          );
+        }
+
+        if (typeof parsed['officialBankVersion'] === 'string' && parsed['officialBankVersion'].trim()) {
+          this.officialBankVersion = parsed['officialBankVersion'].trim();
+        }
+
+        const savedRosterVersion =
+          typeof parsed['studentRosterVersion'] === 'string' ? parsed['studentRosterVersion'].trim() : '';
+        let rosterMigrated = false;
+        if (savedRosterVersion !== OFFICIAL_STUDENT_ROSTER_VERSION) {
+          const upgraded = mergeRekapMasterSnapshotNonDestructive(
+            this.students,
+            this.results,
+            this.externalInfoItems
+          );
+          this.students = upgraded.students;
+          this.results = upgraded.results;
+          this.externalInfoItems = upgraded.infoItems;
+          this.deletedStudentKeys.clear();
+          this.studentRosterVersion = OFFICIAL_STUDENT_ROSTER_VERSION;
+          rosterMigrated = true;
+        } else {
+          this.studentRosterVersion = savedRosterVersion;
+        }
+
+        // Preserve previously published database verbatim; never auto-overwrite or prune existing data on boot.
+        if (!wasPreviouslyInitialized && parsed['officialBankVersion'] !== OFFICIAL_BANK_VERSION) {
           const synced = syncOfficialPdfQuestions(this.questions, OFFICIAL_PDF_QUESTIONS);
           this.questions = synced.questions;
           this.officialBankVersion = OFFICIAL_BANK_VERSION;
-          this.saveToFile();
-        } else {
+        } else if (!wasPreviouslyInitialized) {
           const deduped = deduplicateQuestions(this.questions);
           if (deduped.removedCount > 0) {
             this.questions = deduped.questions;
-            this.saveToFile();
           }
         }
+
+        const dedupedOnBoot = deduplicateStudentsAndRemapResults(this.students, this.results);
+        this.students = dedupedOnBoot.students;
+        this.results = this.normalizeResultRowIndicesList(dedupedOnBoot.results);
+        if (dedupedOnBoot.removedCount > 0) {
+          rosterMigrated = true;
+        }
         this.db_initialized = true;
+        if (rosterMigrated) {
+          this.saveToFile();
+        } else {
+          this.lastKnownStoreMtimeMs = this.getFileMtimeMs(this.dataFilePath);
+        }
       } else {
+        this.initializedFromExistingStore = false;
+        this.students = normalizeStudentRowIndices(this.students);
+        this.results = this.normalizeResultRowIndicesList(
+          syncResultsWithStudentsAuthoritative(this.results, this.students)
+        );
         this.saveToFile();
       }
     } catch {
-      // Fallback to in-memory defaults
+      this.students = normalizeStudentRowIndices(this.students);
+      this.results = this.normalizeResultRowIndicesList(
+        syncResultsWithStudentsAuthoritative(this.results, this.students)
+      );
     }
   }
 
@@ -490,14 +565,23 @@ class CbtStorageService {
       const payload = {
         db_initialized: true,
         officialBankVersion: this.officialBankVersion,
+        studentRosterVersion: this.studentRosterVersion,
+        savedAt: new Date().toISOString(),
         config: safeConfig,
         questions: this.questions,
         students: this.students,
         results: this.results,
+        deletedStudentKeys: Array.from(this.deletedStudentKeys),
         externalInfoItems: this.externalInfoItems,
-        externalSyncSettings: this.externalSyncSettings
+        externalSyncSettings: this.externalSyncSettings,
       };
-      fs.writeFileSync(this.dataFilePath, JSON.stringify(payload, null, 2), 'utf8');
+      writeStoreAtomicWithBackup(
+        this.dataFilePath,
+        this.backupFilePath,
+        payload,
+        this.mirrorFilePaths
+      );
+      this.lastKnownStoreMtimeMs = this.getFileMtimeMs(this.dataFilePath) || Date.now();
     } catch {
       // If disk is readonly, in-memory remains valid
     }
@@ -507,10 +591,16 @@ class CbtStorageService {
     return { ...this.config, GEMINI_API_KEY: '' };
   }
 
+  public getPuspresnasAppUrl(): string {
+    return String(this.externalSyncSettings.puspresnas?.appUrl || PUSPRESNAS_APP_URL).trim();
+  }
+
   public getPublicConfig() {
     return {
       status: 'success',
       serverTimeISO: new Date().toISOString(),
+      puspresnasAppName: PUSPRESNAS_APP_NAME,
+      puspresnasAppUrl: this.getPuspresnasAppUrl(),
       config: {
         ANTI_CHEAT_ENABLED: this.config.ANTI_CHEAT_ENABLED,
         JADWAL_PENYISIHAN_MULAI: this.config.JADWAL_PENYISIHAN_MULAI,
@@ -540,38 +630,118 @@ class CbtStorageService {
   }
 
   public getAdminData() {
-    // Poin 10: Urutan peserta terbaru / paling update di baris paling atas (DESC)
+    this.reloadIfExternalFileChanged();
+    this.students = normalizeStudentRowIndices(this.students);
+    this.results = this.normalizeResultRowIndicesList(
+      syncResultsWithStudentsAuthoritative(this.results, this.students)
+    );
+
+    // Poin 10: Urutan peserta terbaru / paling update di baris paling atas (DESC) dengan tie-breaker deterministik
     const sortedStudents = [...this.students].sort((a, b) => {
-      const tA = new Date(a.timestampDaftar || 0).getTime();
-      const tB = new Date(b.timestampDaftar || 0).getTime();
-      return tB - tA;
+      const tA = this.parseSortableTimestampMs(a.timestampDaftar || a.registeredAt || a.waktuDaftar);
+      const tB = this.parseSortableTimestampMs(b.timestampDaftar || b.registeredAt || b.waktuDaftar);
+      if (tB !== tA) return tB - tA;
+      const rowDiff = (Number(b.rowIndex) || 0) - (Number(a.rowIndex) || 0);
+      if (rowDiff !== 0) return rowDiff;
+      return String(b.idSiswa || '').localeCompare(String(a.idSiswa || ''));
     });
 
     const TOTAL_SOAL_TAMPIL = 20;
-    const normalizedResults = this.results.map((r, i) => {
-      const benar = Math.min(Math.max(Number(r.totalBenar) || 0, 0), TOTAL_SOAL_TAMPIL);
-      const salah = (Number(r.totalSalah) > TOTAL_SOAL_TAMPIL || (benar + Number(r.totalSalah) !== TOTAL_SOAL_TAMPIL))
-        ? (TOTAL_SOAL_TAMPIL - benar)
-        : Number(r.totalSalah);
-      return {
-        ...r,
-        totalBenar: benar,
-        totalSalah: salah,
-        nilaiAkhir: Math.round((benar / TOTAL_SOAL_TAMPIL) * 100),
-        rowIndex: i + 2
-      };
-    });
+    const normalizedResults = [...this.results]
+      .sort((a, b) => {
+        const tA = this.parseSortableTimestampMs(a.timestamp);
+        const tB = this.parseSortableTimestampMs(b.timestamp);
+        if (tB !== tA) return tB - tA;
+        return String(b.idHasil || '').localeCompare(String(a.idHasil || ''));
+      })
+      .map((r, i) => {
+        const rawBenar = Number(r.totalBenar);
+        const rawSalah = Number(r.totalSalah);
+        const rawNilai = Number(r.nilaiAkhir);
+        const hasValidManualNumbers =
+          Number.isFinite(rawBenar) &&
+          rawBenar >= 0 &&
+          rawBenar <= TOTAL_SOAL_TAMPIL &&
+          Number.isFinite(rawSalah) &&
+          rawSalah >= 0 &&
+          rawSalah <= TOTAL_SOAL_TAMPIL &&
+          Number.isFinite(rawNilai) &&
+          rawNilai >= 0 &&
+          rawNilai <= 100;
+
+        if (hasValidManualNumbers) {
+          return {
+            ...r,
+            totalBenar: rawBenar,
+            totalSalah: rawSalah,
+            nilaiAkhir: rawNilai,
+            rowIndex: r.rowIndex || i + 2,
+          };
+        }
+
+        const benar = Math.min(Math.max(Number(r.totalBenar) || 0, 0), TOTAL_SOAL_TAMPIL);
+        const salah =
+          Number(r.totalSalah) > TOTAL_SOAL_TAMPIL || benar + Number(r.totalSalah) !== TOTAL_SOAL_TAMPIL
+            ? TOTAL_SOAL_TAMPIL - benar
+            : Number(r.totalSalah);
+        return {
+          ...r,
+          totalBenar: benar,
+          totalSalah: salah,
+          nilaiAkhir: Math.round((benar / TOTAL_SOAL_TAMPIL) * 100),
+          rowIndex: r.rowIndex || i + 2,
+        };
+      });
 
     return {
       status: 'success',
       results: normalizedResults,
-      students: sortedStudents.map((s, i) => ({ ...s, rowIndex: i + 2 })),
+      students: sortedStudents,
       questions: this.questions.map((q, i) => ({ ...q, rowIndex: i + 2 })),
-      config: { ...this.config, GEMINI_API_KEY: '' }
+      config: { ...this.config, GEMINI_API_KEY: '' },
+      closingBonuses: getAllClosingBonusesForAdmin(),
+    };
+  }
+
+  public checkStudentFinalStatus(params: {
+    idSiswa?: string;
+    token?: string;
+    tokenAkses?: string;
+    nama?: string;
+    noWa?: string;
+  }) {
+    this.reloadIfExternalFileChanged();
+    let idx = findStudentIndexByTarget(this.students, {
+      idSiswa: params.idSiswa,
+      tokenAkses: params.tokenAkses || params.token,
+      namaAnak: params.nama,
+      noWa: params.noWa,
+    });
+    if (idx < 0 && params.nama && params.noWa) {
+      const foundByPhone = findStudentByNameAndPhone(this.students, params.nama, params.noWa);
+      if (foundByPhone) {
+        idx = this.students.findIndex((s) => s.idSiswa === foundByPhone.idSiswa);
+      }
+    }
+    if (idx < 0) {
+      return { status: 'error', isLunas: false, message: 'Data peserta tidak ditemukan.' };
+    }
+    const stu = this.students[idx];
+    const isLunas = stu.statusTiketFinal === 'AKTIF_LUNAS';
+    return {
+      status: 'success',
+      isLunas,
+      statusTiketFinal: stu.statusTiketFinal,
+      namaAnak: stu.namaAnak,
+      tokenAkses: stu.tokenAkses,
+      idSiswa: stu.idSiswa,
+      student: stu,
+      closingBonuses: getClosingBonusesForStatus(stu.statusTiketFinal),
     };
   }
 
   public verifyStudent(nama: string, noWa: string, jenisUjian: string, mapel: string, kategori: string) {
+    this.reloadIfExternalFileChanged();
     const namaClean = String(nama || '').trim().toLowerCase();
     const phoneClean = normalizeIndonesianPhone(noWa);
 
@@ -635,38 +805,52 @@ class CbtStorageService {
       }
     }
 
-    if (isFinal && found.statusTiketFinal !== 'AKTIF_LUNAS') {
+    const activeMapel = canonicalizeSubjectKey(
+      mapel || parseStudentSubjects(found.pilihanMapel)[0] || 'Matematika'
+    );
+    const activeFinalStatus = getFinalTicketStatusForSubject(found, activeMapel);
+    const batasKuotaPerMapel = Math.max(1, Number(found.batasKuota) || Number(this.config.BATAS_KUOTA_UJIAN) || 2);
+    const usedQuotaForMapel = getUsedQuotaForSubject(found, activeMapel, this.results);
+
+    if (isFinal && activeFinalStatus !== 'AKTIF_LUNAS') {
       return {
         status: 'final_locked',
         waAdmin: this.config.WA_ADMIN_FINAL,
         rekening: this.config.REKENING_PEMBAYARAN,
         studentName: found.namaAnak,
         studentToken: found.tokenAkses,
-        message: 'Akses Babak Final Terkunci! Ujian Babak Final hanya dapat diakses oleh peserta yang telah menyelesaikan administrasi Tiket Babak Final.'
+        mataPelajaran: activeMapel,
+        message: `Akses Babak Final untuk mapel ${activeMapel} masih terkunci! Tiket Babak Final berlaku Rp 99.000 per siswa per mapel. Silakan selesaikan administrasi Tiket Final untuk mapel ${activeMapel}.`
       };
     }
 
-    if (!isSimulasi && found.kuotaTerpakai >= found.batasKuota) {
+    if (!isSimulasi && usedQuotaForMapel >= batasKuotaPerMapel) {
       return {
         status: 'error',
-        message: `Batas kuota pengerjaan Anda (${found.kuotaTerpakai}/${found.batasKuota}x) telah habis! Silakan hubungi Panitia/Admin untuk Reset Kuota.`
+        message: `Batas kuota pengerjaan Anda untuk mapel ${activeMapel} (${usedQuotaForMapel}/${batasKuotaPerMapel}x per siswa per mapel) telah habis! Silakan hubungi Panitia/Admin untuk Reset Kuota.`
       };
     }
 
+    const closingBonuses = getClosingBonusesForStatus(found.statusTiketFinal);
     return {
       status: 'success',
+      closingBonuses,
       student: {
         ...found,
+        kuotaPerMapel: getQuotaMapForStudent(found, this.results),
+        kuotaTerpakaiMapel: usedQuotaForMapel,
         jenisUjian: activeJenis,
-        mataPelajaran: mapel || found.pilihanMapel.split(',')[0].trim(),
+        mataPelajaran: activeMapel,
         kategoriKelas: kategori || found.kategoriKelas,
         durasiMenit: Number(this.config.DURASI_UJIAN_MENIT) || 20,
-        antiCheatEnabled: String(this.config.ANTI_CHEAT_ENABLED).toUpperCase() === 'TRUE'
+        antiCheatEnabled: String(this.config.ANTI_CHEAT_ENABLED).toUpperCase() === 'TRUE',
+        closingBonuses,
       }
     };
   }
 
   public registerBatch(wali: any, anakList: any[]) {
+    this.reloadIfExternalFileChanged();
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     const nowIso = new Date().toISOString();
     const batas = Number(this.config.BATAS_KUOTA_UJIAN) || 2;
@@ -686,6 +870,13 @@ class CbtStorageService {
 
       const idSiswa = `STU-${Date.now().toString().slice(-6)}-${i + 1}`;
       const mapelStr = Array.isArray(a.mapel) ? a.mapel.join(', ') : a.mapel || 'Matematika';
+      const parsedSubjects = parseStudentSubjects(mapelStr);
+      const initKuotaMap: Record<string, number> = {};
+      const initTiketMap: Record<string, 'AKTIF_LUNAS' | 'TERKUNCI'> = {};
+      for (const subj of parsedSubjects) {
+        initKuotaMap[subj] = 0;
+        initTiketMap[subj] = 'TERKUNCI';
+      }
 
       const stu: Student = {
         idSiswa,
@@ -704,24 +895,41 @@ class CbtStorageService {
         tokenAkses: token,
         kuotaTerpakai: 0,
         batasKuota: batas,
+        kuotaPerMapel: initKuotaMap,
         statusTiketFinal: 'TERKUNCI',
+        tiketFinalPerMapel: initTiketMap,
         rowIndex: this.students.length + 2
       };
 
-      this.students.push(stu);
+      const dupIdx = this.students.findIndex((existing) => areSameParticipant(existing, stu));
+      let savedStu: Student;
+      if (dupIdx >= 0) {
+        savedStu = mergeDuplicateStudentGroup(this.students[dupIdx], [stu]);
+        this.students[dupIdx] = savedStu;
+      } else {
+        this.students.push(stu);
+        savedStu = stu;
+      }
       cards.push({
-        idSiswa: stu.idSiswa,
-        namaAnak: stu.namaAnak,
-        namaSekolah: stu.namaSekolah,
-        kota: stu.kota,
-        kategoriKelas: stu.kategoriKelas,
-        pilihanMapel: stu.pilihanMapel,
-        tokenAkses: stu.tokenAkses,
-        namaWali: stu.namaWali,
-        noWa: stu.noWa
+        idSiswa: savedStu.idSiswa,
+        namaAnak: savedStu.namaAnak,
+        namaSekolah: savedStu.namaSekolah,
+        kota: savedStu.kota,
+        kategoriKelas: savedStu.kategoriKelas,
+        pilihanMapel: savedStu.pilihanMapel,
+        tokenAkses: savedStu.tokenAkses,
+        namaWali: savedStu.namaWali,
+        noWa: savedStu.noWa
       });
     }
 
+    for (const c of cards) {
+      buildTombstoneKeysForStudent({ idSiswa: c.idSiswa, tokenAkses: c.tokenAkses }).forEach((k) =>
+        this.deletedStudentKeys.delete(k)
+      );
+    }
+    this.students = normalizeStudentRowIndices(this.students);
+    this.results = syncResultsWithStudentsAuthoritative(this.results, this.students);
     this.saveToFile();
     void this.triggerRealtimeSyncPush('peserta_mendaftar', cards.map(c => c.tokenAkses));
     return {
@@ -734,10 +942,14 @@ class CbtStorageService {
   public getQuestionsForStudent(payload: { token: string; jenisUjian: string; mataPelajaran: string; kategoriKelas?: string; sessionQuestionIds?: string[] }) {
     const student = this.students.find(s => s.tokenAkses === payload.token);
     const isFinal = payload.jenisUjian?.toLowerCase().includes('final');
+    const activeMapel = canonicalizeSubjectKey(
+      payload.mataPelajaran || (student ? parseStudentSubjects(student.pilihanMapel)[0] : 'Matematika')
+    );
 
-    if (isFinal && (!student || student.statusTiketFinal !== 'AKTIF_LUNAS')) {
+    if (isFinal && (!student || getFinalTicketStatusForSubject(student, activeMapel) !== 'AKTIF_LUNAS')) {
       return {
         status: 'final_locked',
+        mataPelajaran: activeMapel,
         waAdmin: this.config.WA_ADMIN_FINAL,
         rekening: this.config.REKENING_PEMBAYARAN
       };
@@ -804,6 +1016,7 @@ class CbtStorageService {
     pelanggaranTab: number;
     questionIds?: string[];
   }) {
+    this.reloadIfExternalFileChanged();
     const { student, answers, waktuPengerjaanDetik, pelanggaranTab, questionIds } = payload;
     const TOTAL_SOAL_TAMPIL = 20; // Konstanta wajib: mengacu pada 20 soal tampil, dilarang 50 bank soal
 
@@ -860,150 +1073,205 @@ class CbtStorageService {
 
     const nowIso = new Date().toISOString();
     const idHasil = `RES-${Date.now().toString().slice(-8)}`;
+    const matchedIdx = findStudentIndexByTarget(this.students, student);
+    const liveStudent = matchedIdx >= 0 ? this.students[matchedIdx] : undefined;
+    const activeMapel = canonicalizeSubjectKey(student.mataPelajaran || 'Matematika');
+    const authoritativeFinalStatus = liveStudent
+      ? getFinalTicketStatusForSubject(liveStudent, activeMapel)
+      : (student.statusTiketFinal || 'TERKUNCI');
 
     const resultRecord: ExamResult = {
       idHasil,
       rowIndex: this.results.length + 2,
       timestamp: nowIso,
-      tokenAkses: student.tokenAkses || '-',
-      namaAnak: student.namaAnak || '-',
-      namaSekolah: student.namaSekolah || '-',
-      kota: student.kota || 'INDONESIA',
-      kategoriKelas: student.kategoriKelas || '-',
+      tokenAkses: liveStudent?.tokenAkses || student.tokenAkses || '-',
+      namaAnak: liveStudent?.namaAnak || student.namaAnak || '-',
+      namaSekolah: liveStudent?.namaSekolah || student.namaSekolah || '-',
+      kota: liveStudent?.kota || student.kota || 'INDONESIA',
+      kategoriKelas: student.kategoriKelas || liveStudent?.kategoriKelas || '-',
       jenisUjian: student.jenisUjian || 'Babak Penyisihan',
-      mataPelajaran: student.mataPelajaran || 'Matematika',
+      mataPelajaran: activeMapel,
       nilaiAkhir,
       totalBenar,
       totalSalah,
       waktuDetik: Number(waktuPengerjaanDetik) || 0,
       pelanggaranTab: Number(pelanggaranTab) || 0,
       detailJawabanJson: JSON.stringify(answers),
-      namaWali: student.namaWali,
-      noWa: student.noWa,
-      statusTiketFinal: student.statusTiketFinal
+      namaWali: liveStudent?.namaWali || student.namaWali,
+      noWa: liveStudent?.noWa || student.noWa,
+      statusTiketFinal: authoritativeFinalStatus
     };
 
+    const previousResultsSnapshot = this.results.slice();
     this.results.unshift(resultRecord);
 
-    // Increment quota usage if not Simulation
-    if (!student.jenisUjian?.toLowerCase().includes('simulasi')) {
-      const stuObj = this.students.find(s => s.tokenAkses === student.tokenAkses);
-      if (stuObj) {
-        stuObj.kuotaTerpakai = (stuObj.kuotaTerpakai || 0) + 1;
-      }
+    // Increment per-student per-subject quota usage if not Simulation
+    if (!student.jenisUjian?.toLowerCase().includes('simulasi') && liveStudent && matchedIdx >= 0) {
+      this.students[matchedIdx] = incrementQuotaForSubject(liveStudent, activeMapel, previousResultsSnapshot);
     }
 
+    this.students = normalizeStudentRowIndices(this.students);
+    this.results = this.normalizeResultRowIndicesList(
+      syncResultsWithStudentsAuthoritative(this.results, this.students)
+    );
     this.saveToFile();
     const examEvent = student.jenisUjian?.toLowerCase().includes('simulasi') ? 'simulasi_selesai' : 'ujian_selesai';
-    void this.triggerRealtimeSyncPush(examEvent, student.tokenAkses ? [student.tokenAkses] : undefined);
+    void this.triggerRealtimeSyncPush(examEvent, resultRecord.tokenAkses && resultRecord.tokenAkses !== '-' ? [resultRecord.tokenAkses] : undefined);
 
     return {
       status: 'success',
       receipt: {
         idHasil,
         timestamp: nowIso,
-        tokenAkses: student.tokenAkses,
-        namaAnak: student.namaAnak,
-        namaSekolah: student.namaSekolah,
-        kota: student.kota,
-        kategoriKelas: student.kategoriKelas,
-        jenisUjian: student.jenisUjian,
-        mataPelajaran: student.mataPelajaran,
-        waktuDetik: waktuPengerjaanDetik
+        tokenAkses: resultRecord.tokenAkses,
+        namaAnak: resultRecord.namaAnak,
+        namaSekolah: resultRecord.namaSekolah,
+        kota: resultRecord.kota,
+        kategoriKelas: resultRecord.kategoriKelas,
+        jenisUjian: resultRecord.jenisUjian,
+        mataPelajaran: resultRecord.mataPelajaran,
+        waktuDetik: waktuPengerjaanDetik,
+        statusTiketFinal: authoritativeFinalStatus,
+        closingBonuses: getClosingBonusesForStatus(authoritativeFinalStatus),
       }
     };
   }
 
-  public updateSingleResult(editData: { rowIndex?: number; idHasil?: string; nilaiAkhir: number; totalBenar: number; totalSalah: number; waktuDetik: number }) {
-    const target = this.results.find(r =>
-      (editData.idHasil && r.idHasil === editData.idHasil) ||
-      (editData.rowIndex !== undefined && (r.rowIndex === Number(editData.rowIndex) || this.results.indexOf(r) === Number(editData.rowIndex) - 2))
+  public updateSingleResult(editData: EditableResultPatch) {
+    this.reloadIfExternalFileChanged();
+    const targetIdx = this.results.findIndex(
+      (r, idx) =>
+        (editData.idHasil && r.idHasil === editData.idHasil) ||
+        (editData.rowIndex !== undefined &&
+          (r.rowIndex === Number(editData.rowIndex) || idx === Number(editData.rowIndex) - 2))
     );
-    if (!target) {
-      return { status: 'error', message: 'Data hasil ujian tidak ditemukan!' };
+    if (targetIdx < 0) {
+      return { status: 'error', statusCode: 404, message: 'Data hasil ujian tidak ditemukan!' };
     }
 
-    const KUOTA_SOAL = 20;
-    const benar = Math.min(Math.max(Number(editData.totalBenar) || 0, 0), KUOTA_SOAL);
-    const salah = editData.totalSalah !== undefined && !isNaN(Number(editData.totalSalah))
-      ? Math.max(0, Number(editData.totalSalah))
-      : KUOTA_SOAL - benar;
-    const nilai = editData.nilaiAkhir !== undefined && !isNaN(Number(editData.nilaiAkhir))
-      ? Math.min(100, Math.max(0, Number(editData.nilaiAkhir)))
-      : Math.round((benar / KUOTA_SOAL) * 100);
-
-    target.nilaiAkhir = nilai;
-    target.totalBenar = benar;
-    target.totalSalah = salah;
-    target.waktuDetik = Math.max(1, Number(editData.waktuDetik) || 60);
-
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('nilai_diubah', target.tokenAkses ? [target.tokenAkses] : undefined);
-    return {
-      status: 'success',
-      message: 'Data hasil ujian peserta berhasil diperbarui!',
-      updated: target
-    };
-  }
-
-  public toggleStudentFinalTicket(rowIndexOrToken: number | string) {
-    const target = this.students.find(s => s.rowIndex === Number(rowIndexOrToken) || s.tokenAkses === rowIndexOrToken);
-    if (!target) {
-      return { status: 'error', message: 'Peserta tidak ditemukan.' };
+    const target = this.results[targetIdx];
+    const patched = applyEditableResultPatch(target, editData || {});
+    if (!patched.ok) {
+      return { status: 'error', statusCode: 400, message: patched.message };
     }
 
-    target.statusTiketFinal = target.statusTiketFinal === 'AKTIF_LUNAS' ? 'TERKUNCI' : 'AKTIF_LUNAS';
+    this.results[targetIdx] = patched.updated;
 
-    // also reflect in results if present
-    this.results.forEach(r => {
-      if (r.tokenAkses === target.tokenAkses) {
-        r.statusTiketFinal = target.statusTiketFinal;
+    // Sync edited participant metadata, award, and final ticket status onto linked Student BEFORE authoritative sync
+    const targetTokenNorm = String(target.tokenAkses || '').trim().toUpperCase();
+    const targetNameNorm = String(target.namaAnak || '').trim().toUpperCase();
+    const targetWaNorm = normalizeIndonesianPhone(target.noWa || '');
+    let stuIdx =
+      targetTokenNorm && targetTokenNorm !== '-'
+        ? this.students.findIndex((s) => String(s.tokenAkses || '').trim().toUpperCase() === targetTokenNorm)
+        : -1;
+    if (stuIdx < 0 && targetNameNorm && targetWaNorm) {
+      stuIdx = this.students.findIndex(
+        (s) =>
+          String(s.namaAnak || '').trim().toUpperCase() === targetNameNorm &&
+          normalizeIndonesianPhone(s.noWa || '') === targetWaNorm
+      );
+    }
+
+    let updatedStudent: Student | undefined;
+    if (stuIdx >= 0) {
+      let nextStu: Student = { ...this.students[stuIdx] };
+      const sp = patched.studentPatch;
+      if (sp.namaAnak !== undefined) nextStu.namaAnak = sp.namaAnak;
+      if (sp.namaSekolah !== undefined) nextStu.namaSekolah = sp.namaSekolah;
+      if (sp.kota !== undefined) nextStu.kota = sp.kota;
+      if (sp.kategoriKelas !== undefined) nextStu.kategoriKelas = sp.kategoriKelas;
+      if (sp.predikatJuaraAdmin !== undefined) {
+        nextStu.predikatJuaraAdmin = sp.predikatJuaraAdmin;
+        nextStu.predikatJuara = sp.predikatJuaraAdmin;
       }
-    });
+      if (sp.statusTiketFinal) {
+        nextStu = applyFinalTicketStatusForSubject(
+          nextStu,
+          sp.statusTiketFinal,
+          sp.mataPelajaranForTicket || patched.updated.mataPelajaran
+        );
+      }
+      this.students[stuIdx] = nextStu;
+      updatedStudent = nextStu;
+    }
+
+    this.results = this.normalizeResultRowIndicesList(
+      syncResultsWithStudentsAuthoritative(this.results, this.students)
+    );
+    const syncedResult =
+      this.results.find((r) => r.idHasil === patched.updated.idHasil) || patched.updated;
 
     this.saveToFile();
-    void this.triggerRealtimeSyncPush('tiket_final_diubah', [target.tokenAkses]);
+    void this.triggerRealtimeSyncPush(
+      'nilai_diubah',
+      syncedResult.tokenAkses ? [syncedResult.tokenAkses] : undefined
+    );
     return {
       status: 'success',
-      newStatus: target.statusTiketFinal,
-      message: `Status Tiket Babak Final untuk ${target.namaAnak} diubah menjadi ${target.statusTiketFinal}!`
+      message: 'Data rekapitulasi nilai peserta berhasil diperbarui!',
+      updated: syncedResult,
+      result: syncedResult,
+      ...(updatedStudent ? { student: updatedStudent } : {}),
     };
   }
 
-  public bulkFinalTicket(targetList: string | (number | string)[], statusVal: string) {
-    const cleanStatus = statusVal === 'AKTIF_LUNAS' ? 'AKTIF_LUNAS' : 'TERKUNCI';
-    let count = 0;
-
-    if (targetList === 'ALL') {
-      this.students.forEach(s => {
-        s.statusTiketFinal = cleanStatus;
-        count++;
-      });
-      this.results.forEach(r => {
-        r.statusTiketFinal = cleanStatus;
-      });
-    } else if (Array.isArray(targetList)) {
-      const set = new Set(targetList.map(String));
-      const matchedTokens = new Set<string>();
-      this.students.forEach(s => {
-        if (set.has(String(s.rowIndex)) || set.has(s.tokenAkses)) {
-          s.statusTiketFinal = cleanStatus;
-          matchedTokens.add(s.tokenAkses);
-          count++;
-        }
-      });
-      this.results.forEach(r => {
-        if (matchedTokens.has(r.tokenAkses)) {
-          r.statusTiketFinal = cleanStatus;
-        }
-      });
+  public toggleStudentFinalTicket(
+    target: StudentTargetInput,
+    explicitStatus?: unknown,
+    mataPelajaran?: string
+  ) {
+    const res = applyManualFinalTicketToggle(this.students, this.results, target, explicitStatus, mataPelajaran);
+    if (!res.ok || !res.updatedStudent) {
+      return { status: 'error', message: res.message };
     }
 
+    this.students = res.students;
+    this.results = res.results;
     this.saveToFile();
-    void this.triggerRealtimeSyncPush('tiket_final_massal');
+
+    const pushEvent = res.newStatus === 'AKTIF_LUNAS' ? 'tiket_final_dibuka' : 'tiket_final_dikunci';
+    void this.triggerRealtimeSyncPush(pushEvent, [res.updatedStudent.tokenAkses]);
+
     return {
       status: 'success',
-      message: `Berhasil mengubah ${count} peserta menjadi ${cleanStatus}!`
+      newStatus: res.newStatus,
+      previousStatus: res.previousStatus,
+      mataPelajaran: res.mataPelajaran,
+      student: res.updatedStudent,
+      totalFinalPaid: this.students.filter((s) => s.statusTiketFinal === 'AKTIF_LUNAS').length,
+      message: res.message,
+    };
+  }
+
+  public bulkFinalTicket(targetList: 'ALL' | StudentTargetInput[], statusVal: string) {
+    const res = applyBulkFinalTicketUpdate(this.students, this.results, targetList, statusVal);
+    if (!res.ok) {
+      return {
+        status: 'error',
+        matchedCount: 0,
+        newStatus: res.newStatus,
+        message: res.message,
+      };
+    }
+
+    this.students = res.students;
+    this.results = res.results;
+    this.saveToFile();
+
+    const pushEvent = res.newStatus === 'AKTIF_LUNAS' ? 'tiket_final_massal_dibuka' : 'tiket_final_massal_dikunci';
+    void this.triggerRealtimeSyncPush(pushEvent, res.matchedTokens);
+
+    return {
+      status: 'success',
+      newStatus: res.newStatus,
+      matchedCount: res.matchedCount,
+      changedCount: res.changedCount,
+      unmatchedCount: res.unmatchedCount,
+      matchedTokens: res.matchedTokens,
+      matchedIds: res.matchedIds,
+      totalFinalPaid: this.students.filter((s) => s.statusTiketFinal === 'AKTIF_LUNAS').length,
+      message: res.message,
     };
   }
 
@@ -1019,12 +1287,15 @@ class CbtStorageService {
     noWa: string;
     kategoriKelas: string;
     pilihanMapel: string;
+    nisn?: string;
   }) {
-    const target = this.students.find(
-      s => (payload.idSiswa && s.idSiswa === payload.idSiswa) ||
-           (payload.tokenAkses && s.tokenAkses === payload.tokenAkses) ||
-           (payload.rowIndex && s.rowIndex === Number(payload.rowIndex))
-    );
+    this.reloadIfExternalFileChanged();
+    const idx = findStudentIndexByTarget(this.students, {
+      idSiswa: payload.idSiswa,
+      tokenAkses: payload.tokenAkses,
+      rowIndex: payload.rowIndex,
+    });
+    const target = idx >= 0 ? this.students[idx] : undefined;
 
     if (!target) {
       return { status: 'error', message: 'Data peserta tidak ditemukan di database.' };
@@ -1037,22 +1308,15 @@ class CbtStorageService {
     if (payload.kota !== undefined && payload.kota !== null) {
       target.kota = String(payload.kota).trim().toUpperCase();
     }
+    if (payload.nisn !== undefined && payload.nisn !== null) {
+      target.nisn = String(payload.nisn).trim();
+    }
     target.noWa = String(payload.noWa || '').trim();
     target.kategoriKelas = String(payload.kategoriKelas || target.kategoriKelas).trim();
     target.pilihanMapel = String(payload.pilihanMapel || target.pilihanMapel).trim();
 
-    // Sinkronkan juga ke tabel hasil ujian jika ada data ujian peserta ini
-    this.results.forEach(r => {
-      if (r.tokenAkses === target.tokenAkses) {
-        r.namaAnak = target.namaAnak;
-        r.namaSekolah = target.namaSekolah;
-        r.namaWali = target.namaWali;
-        r.noWa = target.noWa;
-        r.kategoriKelas = target.kategoriKelas;
-        if (target.kota) r.kota = target.kota;
-      }
-    });
-
+    this.students = normalizeStudentRowIndices(this.students);
+    this.results = syncResultsWithStudentsAuthoritative(this.results, this.students);
     this.saveToFile();
     void this.triggerRealtimeSyncPush('data_peserta_diubah', [target.tokenAkses]);
     return {
@@ -1062,20 +1326,86 @@ class CbtStorageService {
     };
   }
 
-  public resetQuota(mode: 'MASSAL' | 'INDIVIDU', targetId?: string) {
-    if (mode === 'MASSAL') {
-      this.students.forEach(s => (s.kuotaTerpakai = 0));
-      this.saveToFile();
-      void this.triggerRealtimeSyncPush('kuota_direset');
-      return { status: 'success', message: 'Kuota seluruh peserta berhasil di-reset menjadi 0!' };
+  public setStudentFinalAward(payload: {
+    idSiswa?: string;
+    tokenAkses?: string;
+    rowIndex?: number;
+    award: string;
+  }) {
+    const cleanAward = String(payload.award || '').trim().toUpperCase();
+    if (!['JUARA 1', 'JUARA 2', 'JUARA 3'].includes(cleanAward)) {
+      return { status: 'error', message: 'Predikat juara wajib berupa JUARA 1, JUARA 2, atau JUARA 3.' };
     }
 
-    const s = this.students.find(x => x.tokenAkses === targetId || x.namaAnak === targetId);
-    if (s) {
-      s.kuotaTerpakai = 0;
+    const idx = findStudentIndexByTarget(this.students, {
+      idSiswa: payload.idSiswa,
+      tokenAkses: payload.tokenAkses,
+      rowIndex: payload.rowIndex,
+    });
+
+    const target = idx >= 0 ? this.students[idx] : undefined;
+    if (target) {
+      target.predikatJuaraAdmin = cleanAward;
+      target.predikatJuara = cleanAward;
+    }
+
+    let matchedResultCount = 0;
+    const targetToken = String(target?.tokenAkses || payload.tokenAkses || '').trim().toUpperCase();
+    this.results.forEach((r) => {
+      if (
+        (targetToken && targetToken !== '-' && String(r.tokenAkses || '').trim().toUpperCase() === targetToken) ||
+        (payload.idSiswa && r.idHasil === payload.idSiswa)
+      ) {
+        r.predikatJuaraAdmin = cleanAward;
+        r.predikatJuara = cleanAward;
+        matchedResultCount++;
+      }
+    });
+
+    if (!target && matchedResultCount === 0) {
+      return { status: 'error', message: 'Peserta tidak ditemukan untuk penetapan juara.' };
+    }
+
+    this.saveToFile();
+    void this.triggerRealtimeSyncPush(
+      'sertifikat_predikat_diperbarui',
+      targetToken && targetToken !== '-' ? [targetToken] : undefined
+    );
+
+    return {
+      status: 'success',
+      message: `Penetapan ${cleanAward} untuk ${target?.namaAnak || payload.tokenAkses || 'peserta'} tersimpan & disinkronkan ke Pusat Prestasi Nasional.`,
+      award: cleanAward,
+      student: target,
+    };
+  }
+
+  public resetQuota(mode: 'MASSAL' | 'INDIVIDU', targetId?: string, mataPelajaran?: string) {
+    const cleanMapel = mataPelajaran && mataPelajaran.trim() ? canonicalizeSubjectKey(mataPelajaran) : undefined;
+    if (mode === 'MASSAL') {
+      this.students = this.students.map((s) => resetQuotaForStudent(s, cleanMapel));
       this.saveToFile();
-      void this.triggerRealtimeSyncPush('kuota_direset', [s.tokenAkses]);
-      return { status: 'success', message: `Kuota pengerjaan ${s.namaAnak} berhasil di-reset menjadi 0!` };
+      void this.triggerRealtimeSyncPush('kuota_direset');
+      return {
+        status: 'success',
+        message: cleanMapel
+          ? `Kuota pengerjaan mapel ${cleanMapel} untuk seluruh peserta berhasil di-reset menjadi 0!`
+          : 'Kuota pengerjaan semua mapel seluruh peserta berhasil di-reset menjadi 0!',
+      };
+    }
+
+    const idx = this.students.findIndex(x => x.tokenAkses === targetId || x.namaAnak === targetId || x.idSiswa === targetId);
+    if (idx >= 0) {
+      const updated = resetQuotaForStudent(this.students[idx], cleanMapel);
+      this.students[idx] = updated;
+      this.saveToFile();
+      void this.triggerRealtimeSyncPush('kuota_direset', [updated.tokenAkses]);
+      return {
+        status: 'success',
+        message: cleanMapel
+          ? `Kuota pengerjaan ${updated.namaAnak} (mapel ${cleanMapel}) berhasil di-reset menjadi 0!`
+          : `Kuota pengerjaan semua mapel ${updated.namaAnak} berhasil di-reset menjadi 0!`,
+      };
     }
 
     return { status: 'error', message: 'Peserta tidak ditemukan.' };
@@ -1203,6 +1533,7 @@ class CbtStorageService {
   }
 
   public deleteResult(idHasilOrToken: string, rowIndex?: number) {
+    this.reloadIfExternalFileChanged();
     if (!idHasilOrToken && (rowIndex === undefined || rowIndex === null)) {
       return { status: 'error', message: 'Identitas hasil ujian wajib disertakan.' };
     }
@@ -1214,6 +1545,7 @@ class CbtStorageService {
     );
     if (idx >= 0) {
       const removed = this.results.splice(idx, 1)[0];
+      this.results = syncResultsWithStudentsAuthoritative(this.results, this.students);
       this.saveToFile();
       void this.triggerRealtimeSyncPush('hasil_dihapus');
       return { status: 'success', message: `Hasil ujian ${removed.namaAnak} (${removed.idHasil || removed.tokenAkses}) berhasil dihapus.` };
@@ -1222,6 +1554,7 @@ class CbtStorageService {
   }
 
   public deleteResultsBulk(idHasilList: string[]) {
+    this.reloadIfExternalFileChanged();
     if (!Array.isArray(idHasilList) || idHasilList.length === 0) {
       return { status: 'error', message: 'Daftar hasil ujian yang akan dihapus kosong.' };
     }
@@ -1229,224 +1562,89 @@ class CbtStorageService {
     const initialLen = this.results.length;
     this.results = this.results.filter(r => !set.has(r.idHasil) && !set.has(r.tokenAkses) && !set.has(String(r.rowIndex)));
     const deletedCount = initialLen - this.results.length;
+    this.results = syncResultsWithStudentsAuthoritative(this.results, this.students);
     this.saveToFile();
     void this.triggerRealtimeSyncPush('hasil_dihapus_massal');
     return { status: 'success', message: `Berhasil menghapus ${deletedCount} data hasil ujian.` };
   }
 
-  public deleteStudent(idSiswaOrToken: string, rowIndex?: number) {
-    if (!idSiswaOrToken && (rowIndex === undefined || rowIndex === null)) {
-      return { status: 'error', message: 'Identitas peserta wajib disertakan.' };
+  public deleteStudent(targetOrId: StudentTargetInput, rowIndex?: number) {
+    this.reloadIfExternalFileChanged();
+    const target: StudentTargetInput =
+      typeof targetOrId === 'object' && targetOrId !== null
+        ? targetOrId
+        : {
+            idSiswa: typeof targetOrId === 'string' ? targetOrId : undefined,
+            tokenAkses: typeof targetOrId === 'string' ? targetOrId : undefined,
+            rowIndex: typeof targetOrId === 'number' ? targetOrId : rowIndex,
+          };
+
+    const res = deleteSingleStudentAuthoritative(this.students, this.results, target);
+    if (!res.ok || !res.removedStudent) {
+      return { status: 'error', message: res.message };
     }
-    const cleanId = idSiswaOrToken ? String(idSiswaOrToken).trim() : '';
-    const idx = this.students.findIndex(s =>
-      (cleanId && s.idSiswa === cleanId) ||
-      (cleanId && s.tokenAkses === cleanId) ||
-      (rowIndex !== undefined && rowIndex !== null && s.rowIndex === Number(rowIndex))
-    );
-    if (idx >= 0) {
-      const removed = this.students.splice(idx, 1)[0];
-      // Hapus juga riwayat hasil ujian peserta terkait jika ada
-      if (removed.tokenAkses) {
-        this.results = this.results.filter(r => r.tokenAkses !== removed.tokenAkses);
-      }
-      this.saveToFile();
-      void this.triggerRealtimeSyncPush('peserta_dihapus');
-      return { status: 'success', message: `Data peserta ${removed.namaAnak} (${removed.tokenAkses}) beserta riwayatnya berhasil dihapus.` };
-    }
-    return { status: 'error', message: 'Data peserta tidak ditemukan.' };
+
+    this.students = res.students;
+    this.results = res.results;
+    buildTombstoneKeysForStudent(res.removedStudent).forEach((k) => this.deletedStudentKeys.add(k));
+    this.saveToFile();
+    void this.triggerRealtimeSyncPush('peserta_dihapus');
+
+    const snapshot = this.getAdminData();
+    return {
+      status: 'success',
+      message: res.message,
+      deletedCount: 1,
+      removedResultsCount: res.removedResultsCount,
+      studentCount: snapshot.students.length,
+      resultCount: snapshot.results.length,
+      students: snapshot.students,
+      results: snapshot.results,
+    };
   }
 
-  public deleteStudentsBulk(idList: string[]) {
-    if (!Array.isArray(idList) || idList.length === 0) {
-      return { status: 'error', message: 'Daftar peserta yang akan dihapus kosong.' };
+  public deleteStudentsBulk(targets: StudentTargetInput[]) {
+    this.reloadIfExternalFileChanged();
+    const res = deleteStudentsBulkAuthoritative(this.students, this.results, targets);
+    if (!res.ok) {
+      return { status: 'error', message: res.message };
     }
-    const set = new Set(idList.map(x => String(x).trim()));
-    const initialLen = this.students.length;
-    const removedTokens = new Set<string>();
-    this.students.forEach(s => {
-      if (set.has(s.idSiswa) || set.has(s.tokenAkses) || set.has(String(s.rowIndex))) {
-        if (s.tokenAkses) removedTokens.add(s.tokenAkses);
-      }
-    });
-    this.students = this.students.filter(s => !set.has(s.idSiswa) && !set.has(s.tokenAkses) && !set.has(String(s.rowIndex)));
-    if (removedTokens.size > 0) {
-      this.results = this.results.filter(r => !removedTokens.has(r.tokenAkses));
+
+    this.students = res.students;
+    this.results = res.results;
+    for (const removed of res.removedStudents) {
+      buildTombstoneKeysForStudent(removed).forEach((k) => this.deletedStudentKeys.add(k));
     }
-    const deletedCount = initialLen - this.students.length;
     this.saveToFile();
     void this.triggerRealtimeSyncPush('peserta_dihapus_massal');
-    return { status: 'success', message: `Berhasil menghapus ${deletedCount} data peserta beserta riwayatnya.` };
+
+    const snapshot = this.getAdminData();
+    return {
+      status: 'success',
+      message: res.message,
+      deletedCount: res.deletedCount,
+      removedResultsCount: res.removedResultsCount,
+      studentCount: snapshot.students.length,
+      resultCount: snapshot.results.length,
+      students: snapshot.students,
+      results: snapshot.results,
+    };
   }
 
   public addFictitiousResults(count = 100) {
     const targetCount = Math.min(500, Math.max(1, Number(count) || 100));
+    const batch = generateUniqueFictitiousBatch({
+      count: targetCount,
+      existingStudents: this.students,
+      existingResults: this.results,
+      existingResultCount: this.results.length,
+    });
 
-    const firstNamesMale = [
-      'Ahmad', 'Muhammad', 'Rizky', 'Dimas', 'Fajar', 'Bayu', 'Raditya', 'Arya', 'Kevin', 'Rafi',
-      'Zaki', 'Aditya', 'Danu', 'Ilham', 'Bagas', 'Rian', 'Fikri', 'Galih', 'Satria', 'Rangga',
-      'Farhan', 'Alif', 'Iqbal', 'Hafiz', 'Gilang', 'Aldi', 'Reza', 'Tegar', 'Naufal', 'Yusuf'
-    ];
-    const firstNamesFemale = [
-      'Siti', 'Aisyah', 'Dinda', 'Putri', 'Anisa', 'Zahra', 'Nabila', 'Salma', 'Amanda', 'Syifa',
-      'Tiara', 'Dewi', 'Kirana', 'Tasya', 'Kayla', 'Fitri', 'Laila', 'Safira', 'Nadine', 'Clarissa',
-      'Cantika', 'Aurelia', 'Naura', 'Alyssa', 'Khairunnisa', 'Rania', 'Talitha', 'Sabrina', 'Fasya', 'Zalfa'
-    ];
-    const lastNames = [
-      'Pratama', 'Saputra', 'Hidayat', 'Santoso', 'Wijaya', 'Kusuma', 'Ramadhan', 'Firmansyah', 'Setiawan', 'Nugroho',
-      'Wibowo', 'Permana', 'Siregar', 'Nasution', 'Lubis', 'Tanjung', 'Pasaribu', 'Simanjuntak', 'Utomo', 'Prasetyo',
-      'Hakim', 'Wardhana', 'Mahendra', 'Wicaksono', 'Alamsyah', 'Kurniawan', 'Sudrajat', 'Suryanto', 'Gunawan', 'Hartono'
-    ];
-    const waliNames = [
-      'Budi Santoso', 'Rahmat Hidayat', 'Hendra Wijaya', 'Agus Prasetyo', 'Bambang Irawan',
-      'Joko Susilo', 'Eko Wahyudi', 'Didik Kurniawan', 'Heru Purwanto', 'Asep Saepudin',
-      'Dadang Sudrajat', 'Sri Wahyuni', 'Siti Aminah', 'Endang Rahayu', 'Ratna Sari',
-      'Yuni Astuti', 'Dewi Lestari', 'Tri Utami', 'I Made Suardana', 'Wayan Suteja'
-    ];
-    const schoolsByCategory: Record<string, string[]> = {
-      'KATEGORI A (PAUD/TK)': [
-        'TK Pertiwi 1', 'TK Pembina Negeri', 'TK Al-Azhar Pusat', 'TK IT Insan Kamil',
-        'TK Tarakanita 2', 'TK Aisyiyah Bustanul Athfal 02', 'TK Santa Maria', 'TK Bhayangkari 1',
-        'TK Cendrawasih Emas', 'TK Kartika Chandra', 'TK Bintang Prestasi', 'TK Cita Bangsa Mandiri'
-      ],
-      'KATEGORI B (SD/MI)': [
-        'SDN 1 Menteng', 'SDN Percobaan 2', 'SDN 01 Rawamangun', 'SDN 2 Wonokromo',
-        'SDN 5 Denpasar', 'MI Al-Hikmah', 'MI Nurul Huda', 'SD Tarakanita 3',
-        'SD Al-Azhar 1 Pusat', 'SD Katolik Santo Yusuf', 'SD Kristen Gloria', 'SDN Sukajadi 1 Bandung',
-        'SDN Karanganyar 3', 'SD Unggulan Magelang', 'SD Muhammadiyah 1 Surakarta', 'MIN 1 Kota Malang'
-      ],
-      'KATEGORI C (SMP/MTs)': [
-        'SMPN 1 Jakarta', 'SMPN 2 Surabaya', 'SMPN 1 Medan', 'SMPN 3 Bandung',
-        'SMPN 5 Semarang', 'SMPN 1 Yogyakarta', 'MTsN 1 Malang', 'MTsN 2 Surakarta',
-        'SMP Al-Azhar 9', 'SMP Kanisius', 'SMP Santa Ursula', 'SMP Labschool Jakarta',
-        'SMPN 1 Denpasar', 'SMPN 1 Makassar', 'SMPN 1 Palembang', 'SMP Kristen Petra 1'
-      ]
-    };
-    const streets = [
-      'Jl. Merdeka No. {n}', 'Jl. Diponegoro No. {n}', 'Jl. Sudirman No. {n}, Blok B-{r}',
-      'Jl. Gatot Subroto No. {n}, Kav. {r}', 'Jl. Ahmad Yani No. {n}', 'Jl. Pahlawan No. {n}, RT 0{r}/RW 02',
-      'Jl. Gajah Mada No. {n}', 'Jl. Veteran No. {n}, Komplek Asri', 'Jl. Hayam Wuruk No. {n}',
-      'Jl. Imam Bonjol No. {n}', 'Jl. Pemuda No. {n}, Kel. Mawar', 'Jl. Cendrawasih No. {n}'
-    ];
-    const cities = [
-      'JAKARTA PUSAT', 'JAKARTA SELATAN', 'SURABAYA', 'BANDUNG', 'MEDAN', 'SEMARANG',
-      'YOGYAKARTA', 'MALANG', 'SURAKARTA', 'DENPASAR', 'MAKASSAR', 'PALEMBANG',
-      'BALIKPAPAN', 'SAMARINDA', 'BANJARMASIN', 'PEKANBARU', 'BANDAR LAMPUNG',
-      'BOGOR', 'DEPOK', 'TANGERANG', 'BEKASI', 'CIREBON', 'SERANG', 'PADANG', 'MAGELANG'
-    ];
-    const categories = ['KATEGORI A (PAUD/TK)', 'KATEGORI B (SD/MI)', 'KATEGORI C (SMP/MTs)'];
-    const subjects = ['Matematika', 'IPA', 'Bahasa Indonesia', 'Bahasa Inggris'];
-    const examTypes = ['Babak Penyisihan', 'Babak Penyisihan', 'Babak Penyisihan', 'Babak Final', 'Simulasi Ujian'];
-    const passScorePool = [100, 95, 95, 90, 90, 85, 85, 80, 80, 75, 75, 70];
-    const failScorePool = [40, 45, 50, 55, 60, 65];
-    const failPlan = buildFictitiousOutcomePlan(targetCount);
-
-    const now = Date.now();
-    const newStudents: Student[] = [];
-    const newResults: ExamResult[] = [];
-    let actualFailCount = 0;
-    let actualPassCount = 0;
-
-    for (let i = 0; i < targetCount; i++) {
-      const isMale = (i % 2 === 0);
-      const fnPool = isMale ? firstNamesMale : firstNamesFemale;
-      const fn = fnPool[i % fnPool.length];
-      const ln = lastNames[(i * 3 + Math.floor(i / fnPool.length)) % lastNames.length];
-      const namaAnak = `${fn} ${ln}`.toUpperCase();
-      const namaWali = waliNames[(i * 2) % waliNames.length].toUpperCase();
-
-      const kategori = categories[i % categories.length];
-      const mapelList = subjects;
-      const primaryMapel = mapelList[(i + Math.floor(i / 3)) % mapelList.length];
-      const multiMapel = i % 3 === 0 ? `${primaryMapel}, ${mapelList[(i + 1) % mapelList.length]}` : primaryMapel;
-      
-      const schoolList = schoolsByCategory[kategori] || schoolsByCategory['KATEGORI B (SD/MI)'];
-      const namaSekolah = schoolList[(i * 2 + 1) % schoolList.length];
-      const kota = cities[(i * 5) % cities.length];
-      const streetTpl = streets[i % streets.length];
-      const alamat = streetTpl.replace('{n}', String(10 + (i % 88))).replace('{r}', String(1 + (i % 9))) + `, ${kota}`;
-
-      // Distribute timestamps over the last 12 days
-      const daysAgo = (i % 12);
-      const hours = 8 + (i % 12);
-      const minutes = (i * 7) % 60;
-      const seconds = (i * 13) % 60;
-      const recordDate = new Date(now - daysAgo * 86400000);
-      recordDate.setHours(hours, minutes, seconds, 0);
-      const timeStr = recordDate.toISOString().replace('T', ' ').slice(0, 19);
-
-      const tokenAlpha = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-      let randSuffix = '';
-      for (let c = 0; c < 4; c++) {
-        randSuffix += tokenAlpha[Math.floor(Math.random() * tokenAlpha.length)];
-      }
-      const tokenAkses = `OSN-26${randSuffix}`;
-      const idSiswa = `SISWA-${String(now).slice(-5)}${String(i + 1).padStart(3, '0')}`;
-
-      const isFail = failPlan[i];
-      const jenisUjian = isFail
-        ? (i % 4 === 0 ? 'Simulasi Ujian' : 'Babak Penyisihan')
-        : examTypes[i % examTypes.length];
-      const isFinalStage = !isFail && jenisUjian === 'Babak Final';
-      const statusTiketFinal: 'AKTIF_LUNAS' | 'TERKUNCI' = isFail
-        ? 'TERKUNCI'
-        : (isFinalStage || i % 2 === 0 ? 'AKTIF_LUNAS' : 'TERKUNCI');
-
-      const score = isFail
-        ? failScorePool[(i * 7) % failScorePool.length]
-        : passScorePool[(i * 7) % passScorePool.length];
-      const totalBenar = Math.round(score / 5);
-      const totalSalah = 20 - totalBenar;
-      const durationSeconds = 480 + ((i * 37) % 660); // 8 to 19 minutes
-
-      if (isFail) actualFailCount++;
-      else actualPassCount++;
-
-      const studentObj: Student = {
-        idSiswa,
-        timestampDaftar: timeStr,
-        emailWali: `wali.${fn.toLowerCase()}${i + 1}@gmail.com`,
-        namaWali,
-        noWa: `62812${String(20000000 + i * 137).slice(-8)}`,
-        namaAnak,
-        namaSekolah,
-        alamat,
-        kota,
-        kategoriKelas: kategori,
-        pilihanMapel: multiMapel,
-        tokenAkses,
-        kuotaTerpakai: isFinalStage ? 2 : 1,
-        batasKuota: 2,
-        statusTiketFinal
-      };
-      newStudents.push(studentObj);
-
-      const resultObj: ExamResult = {
-        idHasil: `RES-${String(now).slice(-6)}${String(i + 1).padStart(3, '0')}`,
-        rowIndex: this.results.length + i + 2,
-        timestamp: timeStr,
-        tokenAkses,
-        namaAnak,
-        namaSekolah,
-        kota,
-        kategoriKelas: kategori,
-        jenisUjian,
-        mataPelajaran: primaryMapel,
-        nilaiAkhir: score,
-        totalBenar,
-        totalSalah,
-        waktuDetik: durationSeconds,
-        pelanggaranTab: (i % 19 === 0) ? 1 : 0,
-        namaWali,
-        noWa: studentObj.noWa,
-        statusTiketFinal
-      };
-      newResults.push(resultObj);
-    }
-
-    // Insert into database
-    this.students.unshift(...newStudents);
-    this.results.unshift(...newResults);
+    // Insert into database and assign deterministic unique rowIndex
+    this.students.unshift(...batch.students);
+    this.students = normalizeStudentRowIndices(this.students);
+    this.results.unshift(...batch.results);
+    this.results = syncResultsFinalTicketStatus(this.results, this.students);
 
     this.saveToFile();
     void this.triggerRealtimeSyncPush('data_massal_ditambahkan');
@@ -1454,11 +1652,38 @@ class CbtStorageService {
     return {
       status: 'success',
       addedCount: targetCount,
-      passCount: actualPassCount,
-      failCount: actualFailCount,
+      passCount: batch.passCount,
+      failCount: batch.failCount,
       totalResults: this.results.length,
       totalStudents: this.students.length,
-      message: `Berhasil menambahkan ${targetCount} data fiktif (${actualPassCount} lolos, ${actualFailCount} gagal lolos / 30%) ke dalam database!`
+      message: `Berhasil menambahkan ${targetCount} data fiktif unik (${batch.passCount} lolos, ${batch.failCount} gagal lolos / 30%) ke dalam database!`
+    };
+  }
+
+  public deleteFictitiousData() {
+    const cleaned = removeFictitiousRecordsOnly(this.students, this.results);
+
+    this.students = normalizeStudentRowIndices(cleaned.students);
+    this.results = syncResultsFinalTicketStatus(
+      cleaned.results.map((r, idx) => ({ ...r, rowIndex: idx + 2 })),
+      this.students
+    );
+
+    if (cleaned.deletedStudentsCount > 0 || cleaned.deletedResultsCount > 0) {
+      this.saveToFile();
+      void this.triggerRealtimeSyncPush('data_fiktif_dihapus');
+    }
+
+    return {
+      status: 'success',
+      deletedStudentsCount: cleaned.deletedStudentsCount,
+      deletedResultsCount: cleaned.deletedResultsCount,
+      totalStudents: this.students.length,
+      totalResults: this.results.length,
+      message:
+        cleaned.deletedStudentsCount > 0 || cleaned.deletedResultsCount > 0
+          ? `Berhasil menghapus ${cleaned.deletedStudentsCount} peserta fiktif & ${cleaned.deletedResultsCount} hasil fiktif. ${this.students.length} data peserta asli tetap aman!`
+          : `Tidak ada data fiktif untuk dihapus. Semua ${this.students.length} data asli tetap aman.`
     };
   }
 
@@ -1721,6 +1946,13 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
 
       const idSiswa = `SCH-${Date.now().toString().slice(-5)}-${i + 1}`;
       const mapelStr = Array.isArray(a.mapel) ? a.mapel.join(', ') : a.mapel || 'Matematika';
+      const parsedSubjects = parseStudentSubjects(mapelStr);
+      const initKuotaMap: Record<string, number> = {};
+      const initTiketMap: Record<string, 'AKTIF_LUNAS' | 'TERKUNCI'> = {};
+      for (const subj of parsedSubjects) {
+        initKuotaMap[subj] = 0;
+        initTiketMap[subj] = 'TERKUNCI';
+      }
 
       const stu: Student = {
         idSiswa,
@@ -1737,13 +1969,22 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
         tokenAkses: token,
         kuotaTerpakai: 0,
         batasKuota: batas,
-        statusTiketFinal: 'TERKUNCI'
+        kuotaPerMapel: initKuotaMap,
+        statusTiketFinal: 'TERKUNCI',
+        tiketFinalPerMapel: initTiketMap
       };
 
       this.students.unshift(stu);
       cards.push(stu);
     }
 
+    for (const c of cards) {
+      buildTombstoneKeysForStudent({ idSiswa: c.idSiswa, tokenAkses: c.tokenAkses }).forEach((k) =>
+        this.deletedStudentKeys.delete(k)
+      );
+    }
+    this.students = normalizeStudentRowIndices(this.students);
+    this.results = syncResultsWithStudentsAuthoritative(this.results, this.students);
     this.saveToFile();
     void this.triggerRealtimeSyncPush('peserta_sekolah_mendaftar', cards.map(c => c.tokenAkses));
     return {
@@ -1761,40 +2002,129 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     };
   }
 
-  // Poin 17: Auto-Backup & Restore System
+  // Poin 17: Auto-Backup & Restore System (Complete, validated, secret-redacted)
   public getFullBackup() {
-    return {
-      status: 'success',
-      timestamp: new Date().toISOString(),
-      app: 'CBT_OLIMPIADE_SISWA_NASIONAL',
-      version: '2026.4.1',
-      totalQuestions: this.questions.length,
-      totalStudents: this.students.length,
-      totalResults: this.results.length,
-      config: { ...this.config, GEMINI_API_KEY: '' },
+    this.reloadIfExternalFileChanged();
+    const backup = buildFullBackupPayload({
+      config: this.config,
       questions: this.questions,
       students: this.students,
-      results: this.results
+      results: this.results,
+      deletedStudentKeys: Array.from(this.deletedStudentKeys),
+      externalInfoItems: this.externalInfoItems,
+      externalSyncSettings: this.externalSyncSettings,
+      officialBankVersion: this.officialBankVersion,
+      studentRosterVersion: this.studentRosterVersion,
+    });
+
+    return {
+      status: 'success',
+      ...backup,
+      backup,
     };
   }
 
-  public restoreFullBackup(data: any) {
-    if (!data || typeof data !== 'object') {
-      return { status: 'error', message: 'Data backup tidak valid!' };
+  public restoreFullBackup(data: unknown) {
+    const validated = parseAndValidateBackupPayload(data);
+    if (!validated.ok) {
+      return {
+        status: 'error',
+        code: validated.code,
+        message: validated.message,
+      };
     }
 
-    if (data.config) this.config = { ...DEFAULT_CONFIG, ...data.config, REKENING_PEMBAYARAN: 'BCA 555-512-4926 A/N ATMA' };
-    if (Array.isArray(data.questions) && data.questions.length > 0) this.questions = data.questions;
-    if (Array.isArray(data.students) && data.students.length > 0) this.students = data.students;
-    if (Array.isArray(data.results)) this.results = data.results;
+    // Create a pre-restore safety snapshot on disk before mutating live state
+    try {
+      const preRestorePath = this.dataFilePath.endsWith('.json')
+        ? this.dataFilePath.replace(/\.json$/i, '.pre-restore.json')
+        : `${this.dataFilePath}.pre-restore.json`;
+      const preSnapshot = buildFullBackupPayload({
+        config: this.config,
+        questions: this.questions,
+        students: this.students,
+        results: this.results,
+        deletedStudentKeys: Array.from(this.deletedStudentKeys),
+        externalInfoItems: this.externalInfoItems,
+        externalSyncSettings: this.externalSyncSettings,
+        officialBankVersion: this.officialBankVersion,
+        studentRosterVersion: this.studentRosterVersion,
+      });
+      fs.writeFileSync(preRestorePath, JSON.stringify(preSnapshot, null, 2), 'utf8');
+    } catch {
+      // Non-fatal if pre-restore snapshot cannot be written
+    }
 
+    const { normalized } = validated;
+
+    if (normalized.config) {
+      const existingGeminiKey = this.config.GEMINI_API_KEY;
+      const mergedConfig = mergePersistedConfigNonDestructive(DEFAULT_CONFIG, normalized.config);
+      if (!mergedConfig.GEMINI_API_KEY && existingGeminiKey) {
+        mergedConfig.GEMINI_API_KEY = existingGeminiKey;
+      }
+      this.config = mergedConfig;
+    }
+
+    if (normalized.questions !== undefined) {
+      if (normalized.questions.length > 0) {
+        const deduped = deduplicateQuestions(normalized.questions as Question[]);
+        this.questions = deduped.questions;
+      } else if (this.questions.length === 0) {
+        this.questions = [];
+      }
+    }
+
+    if (normalized.students !== undefined) {
+      this.students = normalizeStudentRowIndices(normalized.students as Student[]);
+    }
+
+    if (normalized.results !== undefined) {
+      this.results = normalized.results as ExamResult[];
+    }
+
+    if (normalized.students !== undefined || normalized.results !== undefined) {
+      const dedupedRestore = deduplicateStudentsAndRemapResults(this.students, this.results);
+      this.students = dedupedRestore.students;
+      this.results = this.normalizeResultRowIndicesList(dedupedRestore.results);
+    }
+
+    if (normalized.deletedStudentKeys !== undefined) {
+      this.deletedStudentKeys = new Set(normalized.deletedStudentKeys);
+    } else if (normalized.students !== undefined) {
+      this.deletedStudentKeys.clear();
+    }
+
+    if (normalized.externalInfoItems !== undefined) {
+      this.externalInfoItems = normalized.externalInfoItems as ExternalInfoItem[];
+    }
+
+    if (normalized.externalSyncSettings) {
+      this.externalSyncSettings = mergePersistedExternalSyncSettingsNonDestructive(
+        this.externalSyncSettings,
+        normalized.externalSyncSettings
+      );
+    }
+
+    if (normalized.officialBankVersion) {
+      this.officialBankVersion = normalized.officialBankVersion;
+    }
+
+    // Keep official roster version pinned so subsequent server restarts/publishes never overwrite restored data
+    this.studentRosterVersion = OFFICIAL_STUDENT_ROSTER_VERSION;
     this.db_initialized = true;
     this.saveToFile();
     void this.triggerRealtimeSyncPush('database_dipulihkan');
 
     return {
       status: 'success',
-      message: `Restore berhasil! Memulihkan ${this.questions.length} butir soal, ${this.students.length} peserta, dan ${this.results.length} hasil ujian.`
+      restoredSummary: {
+        totalQuestions: this.questions.length,
+        totalStudents: this.students.length,
+        totalResults: this.results.length,
+        backupTimestamp: validated.summary.timestamp,
+      },
+      message: `Restore berhasil! Memulihkan ${this.students.length} peserta, ${this.results.length} hasil ujian, dan ${this.questions.length} butir soal.`,
     };
   }
 
@@ -1867,16 +2197,93 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
   }
 
   // -------------------------------------------------------------
-  // External Companion App Synchronization (App 8a591da2 <-> App 57949ba7)
+  // External Companion App Synchronization & Pusat Prestasi Nasional
   // -------------------------------------------------------------
+  public isPuspresnasReadAllowed(): boolean {
+    return this.externalSyncSettings.puspresnas?.allowFullReadAccess !== false;
+  }
+
   public getExternalExportPayload(): ExternalExportPayload {
     return buildExternalExportPayload(
       this.students,
       this.results,
       this.questions,
       this.config,
-      this.externalInfoItems
+      this.externalInfoItems,
+      {
+        allowFullReadAccess: this.isPuspresnasReadAllowed(),
+        autoSyncEnabled: this.externalSyncSettings.puspresnas?.autoSync !== false,
+        appUrl: this.getPuspresnasAppUrl(),
+      }
     );
+  }
+
+  public getExternalCertificates(filters?: {
+    q?: string;
+    token?: string;
+    nomor?: string;
+    nomorSertifikat?: string;
+    idSiswa?: string;
+    wa?: string;
+    babak?: string;
+    jenisUjian?: string;
+    kategori?: string;
+    mapel?: string;
+    unlocked?: string;
+    predikat?: string;
+  }) {
+    const appUrl = this.getPuspresnasAppUrl();
+    const allCerts = buildExternalCertificates(this.students, this.results, appUrl);
+    const filtered = filterExternalCertificates(allCerts, filters);
+    const allowed = this.isPuspresnasReadAllowed();
+    return {
+      status: 'success',
+      accessGranted: allowed,
+      allowFullReadAccess: allowed,
+      allowDataFetch: allowed,
+      targetAppId: PUSPRESNAS_APP_ID,
+      targetAppName: PUSPRESNAS_APP_NAME,
+      targetAppUrl: appUrl,
+      total: filtered.length,
+      totalCertificatesAll: allCerts.length,
+      totalStudents: this.students.length,
+      exportedAt: new Date().toISOString(),
+      certificates: filtered,
+    };
+  }
+
+  public verifyPuspresnasCertificate(filters?: {
+    q?: string;
+    token?: string;
+    nomor?: string;
+    nomorSertifikat?: string;
+    idSiswa?: string;
+    wa?: string;
+    babak?: string;
+  }) {
+    const appUrl = this.getPuspresnasAppUrl();
+    const certRes = this.getExternalCertificates(filters);
+    const partRes = this.getExternalParticipants({
+      q: filters?.q,
+      token: filters?.token,
+      wa: filters?.wa,
+    });
+    const matchedCert = certRes.certificates[0] || null;
+    const matchedPart = partRes.participants[0] || null;
+    return {
+      status: 'success',
+      accessGranted: certRes.accessGranted,
+      targetAppName: PUSPRESNAS_APP_NAME,
+      targetAppUrl: appUrl,
+      verified: certRes.certificates.length > 0 || partRes.participants.length > 0,
+      totalMatchedCertificates: certRes.certificates.length,
+      totalMatchedParticipants: partRes.participants.length,
+      certificate: matchedCert,
+      participant: matchedPart,
+      certificates: certRes.certificates,
+      participants: partRes.participants,
+      verifiedAt: new Date().toISOString(),
+    };
   }
 
   public getExternalParticipants(filters?: {
@@ -1885,8 +2292,26 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     wa?: string;
     kategori?: string;
     mapel?: string;
+    status?: string;
   }) {
-    let list = mapStudentsToExternalParticipants(this.students, this.results, this.config);
+    const syncedResults = syncResultsFinalTicketStatus(this.results, this.students);
+    let filteredStudents = [...this.students];
+    if (filters?.status) {
+      const st = filters.status.trim().toUpperCase();
+      const stagesMap = buildStudentCompletedStagesMap(this.students, syncedResults);
+      if (st === 'NOT_YET' || st === 'BELUM_UJIAN' || st === 'BELUM_UJIAN_BABAK_APAPUN' || st === 'UNEXAMINED') {
+        filteredStudents = this.students.filter((s, idx) =>
+          !(s.isFictitious === true || String(s.idSiswa || '').toUpperCase().startsWith('SISWA-')) &&
+          doesStudentMatchExamStageFilter(s, idx, 'NOT_YET', stagesMap)
+        );
+      } else if (st === 'ANY_EXAM' || st === 'SUDAH_UJIAN') {
+        filteredStudents = this.students.filter((s, idx) =>
+          doesStudentMatchExamStageFilter(s, idx, 'ANY_EXAM', stagesMap)
+        );
+      }
+    }
+
+    let list = mapStudentsToExternalParticipants(filteredStudents, syncedResults, this.config);
     if (filters?.token) {
       const t = filters.token.trim().toUpperCase();
       list = list.filter(p => p.tokenAkses.toUpperCase() === t || p.idPeserta.toUpperCase() === t);
@@ -1924,6 +2349,72 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     };
   }
 
+  public getExternalUnexaminedParticipants(filters?: {
+    q?: string;
+    token?: string;
+    wa?: string;
+    kategori?: string;
+    mapel?: string;
+    includeFictitious?: boolean;
+  }) {
+    const syncedResults = syncResultsFinalTicketStatus(this.results, this.students);
+    let list = mapUnexaminedParticipantsForBot(this.students, syncedResults, this.config, {
+      includeFictitious: filters?.includeFictitious === true,
+    });
+
+    if (filters?.token) {
+      const t = filters.token.trim().toUpperCase();
+      list = list.filter(p => p.tokenAkses.toUpperCase() === t || p.idPeserta.toUpperCase() === t);
+    }
+    if (filters?.wa) {
+      const waClean = filters.wa.replace(/[^0-9]/g, '');
+      list = list.filter(p => p.nomorWa.replace(/[^0-9]/g, '').includes(waClean));
+    }
+    if (filters?.kategori) {
+      const k = filters.kategori.trim().toLowerCase();
+      list = list.filter(p => p.jenjangKelas.toLowerCase().includes(k));
+    }
+    if (filters?.mapel) {
+      const m = filters.mapel.trim().toLowerCase();
+      list = list.filter(p => p.bidang.toLowerCase().includes(m));
+    }
+    if (filters?.q) {
+      const q = filters.q.trim().toLowerCase();
+      list = list.filter(
+        p =>
+          p.namaSiswa.toLowerCase().includes(q) ||
+          p.namaWali.toLowerCase().includes(q) ||
+          p.sekolah.toLowerCase().includes(q) ||
+          p.tokenAkses.toLowerCase().includes(q) ||
+          p.idPeserta.toLowerCase().includes(q) ||
+          p.nomorWa.toLowerCase().includes(q)
+      );
+    }
+
+    const phoneNumbers = Array.from(
+      new Set(list.map(p => p.nomorWaE164 || formatPhoneWithCountryCode(p.nomorWa)).filter(Boolean))
+    );
+
+    return {
+      status: 'success',
+      accessGranted: true,
+      readAllFeeds: true,
+      sourceAppId: SOURCE_APP_ID,
+      targetAppId: TARGET_APP_ID,
+      targetAppName: TARGET_APP_NAME,
+      followUpStatus: 'BELUM_UJIAN_BABAK_APAPUN',
+      total: list.length,
+      unexaminedCount: list.length,
+      uniquePhoneCount: phoneNumbers.length,
+      phoneNumbers,
+      txtContent: phoneNumbers.join(','),
+      exportedAt: new Date().toISOString(),
+      participants: list,
+      unexaminedParticipants: list,
+      belumUjianParticipants: list,
+    };
+  }
+
   public getExternalResults(filters?: {
     q?: string;
     token?: string;
@@ -1933,7 +2424,7 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     kategori?: string;
     status?: string;
   }) {
-    let list = [...this.results];
+    let list = syncResultsFinalTicketStatus(this.results, this.students);
     if (filters?.token) {
       const t = filters.token.trim().toUpperCase();
       list = list.filter(r => r.tokenAkses.toUpperCase() === t);
@@ -2045,24 +2536,37 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       mapel: filters?.mapel,
       kategori: filters?.kategori,
     });
+    const cRes = this.getExternalCertificates({
+      q: filters?.q,
+      token: filters?.token,
+      wa: filters?.wa,
+      jenisUjian: filters?.jenisUjian,
+      mapel: filters?.mapel,
+      kategori: filters?.kategori,
+    });
     const infoRes = this.getExternalInfo();
     return {
       status: 'success',
       accessGranted: true,
+      allowFullReadAccess: this.isPuspresnasReadAllowed(),
       searchedAt: new Date().toISOString(),
       sourceAppId: SOURCE_APP_ID,
       targetAppId: TARGET_APP_ID,
       targetAppName: TARGET_APP_NAME,
+      puspresnasAppName: PUSPRESNAS_APP_NAME,
+      puspresnasAppUrl: this.getPuspresnasAppUrl(),
       totals: {
         participants: pRes.total,
         students: pRes.students.length,
         results: rRes.total,
+        certificates: cRes.total,
         questions: qRes.total,
         infoItems: infoRes.total,
       },
       participants: pRes.participants,
       students: pRes.students,
       results: rRes.results,
+      certificates: cRes.certificates,
       questions: qRes.questions,
       infoItems: infoRes.infoItems,
     };
@@ -2087,6 +2591,10 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
   }
 
   public getExternalSyncStatus() {
+    const syncedResults = syncResultsFinalTicketStatus(this.results, this.students);
+    const unexaminedCount = mapUnexaminedParticipantsForBot(this.students, syncedResults, this.config).length;
+    const sourceBreakdown = buildSyncedSourceBreakdown(this.students);
+    const examinedSummary = buildExaminedSummary(this.students, syncedResults);
     return {
       status: 'success',
       sync: externalSyncClient.getStatusSummary(this.externalSyncSettings),
@@ -2094,6 +2602,9 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
         totalStudents: this.students.length,
         totalResults: this.results.length,
         totalQuestions: this.questions.length,
+        totalExamined: examinedSummary.totalExamined,
+        totalUnexamined: unexaminedCount,
+        sourceBreakdown,
         totalInfoItems: buildExternalInfoItems(
           this.config,
           {
@@ -2113,25 +2624,42 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
 
   public getExternalSyncManifest() {
     const exp = this.getExternalExportPayload();
+    const allowRead = this.isPuspresnasReadAllowed();
     return {
       status: 'ok',
       accessGranted: true,
-      readAllFeeds: true,
-      scrapingAllowed: true,
-      searchingAllowed: true,
+      readAllFeeds: allowRead,
+      scrapingAllowed: allowRead,
+      searchingAllowed: allowRead,
+      allowFullReadAccess: allowRead,
+      allowDataFetch: allowRead,
       allowCompanionHandoverWrite: true,
       permissions: {
-        read: true,
-        scrape: true,
-        search: true,
-        export: true,
+        read: allowRead,
+        fetch: allowRead,
+        scrape: allowRead,
+        search: allowRead,
+        export: allowRead,
+        certificates: allowRead,
+        participants: allowRead,
         webhookPush: true,
         writeHandover: true,
         excludedFields: ['waktuDetik', 'detailJawabanJson', 'GEMINI_API_KEY']
       },
       sourceAppId: SOURCE_APP_ID,
+      sourceAppUrl: CANONICAL_CBT_DOMAIN,
+      appDomain: CANONICAL_CBT_DOMAIN,
+      cbtEndpoints: buildCanonicalCbtEndpoints(CANONICAL_CBT_DOMAIN),
       targetAppId: TARGET_APP_ID,
       targetAppName: TARGET_APP_NAME,
+      pusatPrestasiNasional: {
+        appId: PUSPRESNAS_APP_ID,
+        appName: PUSPRESNAS_APP_NAME,
+        appUrl: this.externalSyncSettings.puspresnas?.appUrl || PUSPRESNAS_APP_URL,
+        allowFullReadAccess: allowRead,
+        allowDataFetch: allowRead,
+        autoSyncEnabled: this.externalSyncSettings.puspresnas?.autoSync !== false,
+      },
       serverTimeISO: new Date().toISOString(),
       endpoints: {
         manifest: '/api/external-app',
@@ -2140,14 +2668,26 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
         scrapeAll: '/api/external-app/scrape',
         searchAll: '/api/external-app/search',
         participants: '/api/external-app/participants',
+        unexamined: '/api/external-app/unexamined',
+        belumUjian: '/api/external-app/belum-ujian',
+        followUp: '/api/external-app/follow-up',
         students: '/api/external-app/students',
         results: '/api/external-app/results',
+        certificates: '/api/external-app/certificates',
         questions: '/api/external-app/questions',
         info: '/api/external-app/info',
         schedules: '/api/external-app/schedules',
         config: '/api/external-app/config',
         webhookPush: '/api/external-app/webhook',
         handoverPush: '/api/external-app/handover',
+        contactsSync: '/api/external-app/contacts',
+        registrationsSync: '/api/external-app/registrations',
+        ticketFinal: '/api/external-app/ticket-final',
+        puspresnasExport: '/api/puspresnas/export',
+        puspresnasCertificates: '/api/puspresnas/certificates',
+        puspresnasParticipants: '/api/puspresnas/participants',
+        puspresnasVerify: '/api/puspresnas/verify',
+        puspresnasSearch: '/api/puspresnas/search',
       },
       summary: exp.summary,
     };
@@ -2159,6 +2699,7 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     webhookUrl?: string;
     exportUrl?: string;
     syncToken?: string;
+    puspresnas?: Partial<PuspresnasSyncSettings>;
   }) {
     const nextSettings: ExternalSyncSettings = {
       ...this.externalSyncSettings,
@@ -2190,6 +2731,17 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       nextSettings.exportUrl = check.url;
     }
 
+    if (payload.puspresnas && typeof payload.puspresnas === 'object') {
+      const puspCheck = normalizePuspresnasSettingsUpdate(
+        this.externalSyncSettings.puspresnas || getDefaultPuspresnasSettings(),
+        payload.puspresnas
+      );
+      if (!puspCheck.ok) {
+        return { status: 'error', message: puspCheck.error };
+      }
+      nextSettings.puspresnas = puspCheck.settings;
+    }
+
     // Store token ONLY in process memory (never written to .cbt-store.json)
     if (typeof payload.syncToken === 'string' && payload.syncToken.trim()) {
       externalSyncClient.setRuntimeToken(payload.syncToken.trim());
@@ -2200,8 +2752,48 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
 
     return {
       status: 'success',
-      message: 'Konfigurasi & izin akses OSN Bot & Command Center berhasil diperbarui!',
+      message: 'Konfigurasi & izin akses sinkronisasi berhasil diperbarui!',
       sync: externalSyncClient.getStatusSummary(this.externalSyncSettings)
+    };
+  }
+
+  public updatePuspresnasSyncConfig(payload: Partial<PuspresnasSyncSettings> & { baseUrl?: string }) {
+    const current = this.externalSyncSettings.puspresnas || getDefaultPuspresnasSettings();
+    let effectiveIncoming: Partial<PuspresnasSyncSettings> = { ...payload };
+    let isEditorOnlyUrl = false;
+    if (typeof payload.baseUrl === 'string' && payload.baseUrl.trim()) {
+      const derived = derivePuspresnasUrlsFromBase(payload.baseUrl);
+      if (!derived.ok) {
+        return { status: 'error', message: derived.error || 'URL App Pusat Prestasi Nasional tidak valid.' };
+      }
+      isEditorOnlyUrl = Boolean(derived.isEditorUrl);
+      effectiveIncoming = {
+        ...effectiveIncoming,
+        appUrl: derived.appUrl || '',
+        webhookUrl: derived.webhookUrl || '',
+        exportUrl: derived.exportUrl || '',
+      };
+    }
+
+    const check = normalizePuspresnasSettingsUpdate(current, effectiveIncoming);
+    if (!check.ok) {
+      return { status: 'error', message: check.error };
+    }
+    this.externalSyncSettings = {
+      ...this.externalSyncSettings,
+      puspresnas: check.settings,
+    };
+    this.saveToFile();
+    if (check.settings.autoSync !== false) {
+      void this.syncPuspresnasNow('puspresnas_config_updated');
+    }
+    return {
+      status: 'success',
+      isEditorUrl: isEditorOnlyUrl,
+      message: isEditorOnlyUrl
+        ? 'Link App "Pusat Prestasi Nasional" tersimpan untuk tombol Cek Sertifikat. Untuk push webhook server otomatis, gunakan URL publik Deploy Cloud Run (*.run.app).'
+        : 'Pengaturan App & sinkronisasi otomatis Pusat Prestasi Nasional berhasil disimpan!',
+      sync: externalSyncClient.getStatusSummary(this.externalSyncSettings),
     };
   }
 
@@ -2236,7 +2828,10 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
   }
 
   public getExternalWebhookPayload(event = 'manual_snapshot') {
-    const participants = mapStudentsToExternalParticipants(this.students, this.results, this.config);
+    const syncedResults = syncResultsFinalTicketStatus(this.results, this.students);
+    const participants = mapStudentsToExternalParticipants(this.students, syncedResults, this.config);
+    const unexaminedParticipants = mapUnexaminedParticipantsForBot(this.students, syncedResults, this.config);
+    const certificates = buildExternalCertificates(this.students, syncedResults, this.getPuspresnasAppUrl());
     const infoItems = buildExternalInfoItems(
       this.config,
       {
@@ -2246,14 +2841,27 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       },
       this.externalInfoItems
     );
+    const syncedAt = new Date().toISOString();
     return {
       sourceAppId: SOURCE_APP_ID,
+      sourceAppUrl: CANONICAL_CBT_DOMAIN,
+      appDomain: CANONICAL_CBT_DOMAIN,
+      cbtEndpoints: buildCanonicalCbtEndpoints(CANONICAL_CBT_DOMAIN),
       targetAppId: TARGET_APP_ID,
       event,
-      syncedAt: new Date().toISOString(),
+      syncedAt,
       participants,
+      unexaminedParticipants,
+      belumUjianParticipants: unexaminedParticipants,
+      followUpSummary: {
+        totalUnexamined: unexaminedParticipants.length,
+        targetAppId: TARGET_APP_ID,
+        targetAppName: TARGET_APP_NAME,
+        generatedAt: syncedAt,
+      },
       students: this.students,
-      results: sanitizeResultsForExternalSync(this.results),
+      results: sanitizeResultsForExternalSync(syncedResults),
+      certificates,
       infoItems
     };
   }
@@ -2269,8 +2877,19 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
 
   public applyExternalSyncPayload(
     rawPayload: unknown,
-    direction: 'INBOUND' | 'PULL' = 'INBOUND'
+    direction: 'INBOUND' | 'PULL' = 'INBOUND',
+    options?: { silentIfNoChange?: boolean; includeDeleted?: boolean }
   ) {
+    const payloadObj =
+      rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
+        ? (rawPayload as Record<string, unknown>)
+        : null;
+    const includeAllWithoutException =
+      options?.includeDeleted === true ||
+      payloadObj?.['includeAll'] === true ||
+      payloadObj?.['syncAll'] === true ||
+      payloadObj?.['forceFullSync'] === true;
+
     const normalized = normalizeInboundHandoverPayload(rawPayload);
     const incomingParticipants = normalized.participants;
     const incomingResults = normalized.results;
@@ -2285,23 +2904,53 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     let questionsUpdated = 0;
     let infoMerged = 0;
     let configUpdated = false;
+    let sourceCounts = normalized.sourceCounts || {
+      manual: 0,
+      otomatis: 0,
+      kontakTersimpan: 0,
+      cbtPortal: 0,
+    };
 
-    if (incomingParticipants.length > 0) {
-      const merged = mergeIncomingExternalParticipants(
-        this.students,
-        incomingParticipants,
-        Number(this.config.BATAS_KUOTA_UJIAN) || 2
-      );
-      this.students = merged.students;
-      created = merged.created;
-      updated = merged.updated;
+    if (includeAllWithoutException && this.deletedStudentKeys.size > 0) {
+      this.deletedStudentKeys.clear();
     }
 
-    if (incomingResults.length > 0) {
-      const mergedResults = mergeIncomingResults(this.results, incomingResults);
+    const safeIncomingParticipants = includeAllWithoutException
+      ? (incomingParticipants as Record<string, unknown>[])
+      : filterIncomingAgainstDeletedTombstones(
+          incomingParticipants as Record<string, unknown>[],
+          this.deletedStudentKeys
+        );
+    const safeIncomingResults = includeAllWithoutException
+      ? (incomingResults as Record<string, unknown>[])
+      : filterIncomingAgainstDeletedTombstones(
+          incomingResults as Record<string, unknown>[],
+          this.deletedStudentKeys
+        );
+
+    if (safeIncomingParticipants.length > 0) {
+      const merged = mergeIncomingExternalParticipants(
+        this.students,
+        safeIncomingParticipants,
+        Number(this.config.BATAS_KUOTA_UJIAN) || 2
+      );
+      this.students = normalizeStudentRowIndices(merged.students);
+      created = merged.created;
+      updated = merged.updated;
+      sourceCounts = merged.sourceCounts;
+    }
+
+    if (safeIncomingResults.length > 0) {
+      const mergedResults = mergeIncomingResults(this.results, safeIncomingResults);
       this.results = mergedResults.results;
       resultsCreated = mergedResults.created;
       resultsUpdated = mergedResults.updated;
+    }
+
+    if (safeIncomingParticipants.length > 0 || safeIncomingResults.length > 0) {
+      const dedupedInbound = deduplicateStudentsAndRemapResults(this.students, this.results);
+      this.students = dedupedInbound.students;
+      this.results = this.normalizeResultRowIndicesList(dedupedInbound.results);
     }
 
     if (incomingQuestions.length > 0) {
@@ -2329,7 +2978,7 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       }
     }
 
-    if (
+    const hasAnyMutation =
       created > 0 ||
       updated > 0 ||
       resultsCreated > 0 ||
@@ -2337,13 +2986,24 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       questionsCreated > 0 ||
       questionsUpdated > 0 ||
       infoMerged > 0 ||
-      configUpdated
-    ) {
+      configUpdated;
+
+    if (hasAnyMutation) {
       this.saveToFile();
+      if (created > 0 || updated > 0 || resultsCreated > 0 || resultsUpdated > 0 || configUpdated) {
+        void this.syncPuspresnasNow('inbound_sync_auto');
+      }
     }
 
     const parts: string[] = [];
     parts.push(`${created} peserta baru, ${updated} diperbarui`);
+    const srcTags: string[] = [];
+    if (sourceCounts.manual > 0) srcTags.push(`${sourceCounts.manual} manual`);
+    if (sourceCounts.otomatis > 0) srcTags.push(`${sourceCounts.otomatis} otomatis`);
+    if (sourceCounts.kontakTersimpan > 0) srcTags.push(`${sourceCounts.kontakTersimpan} kontak tersimpan`);
+    if (srcTags.length > 0) {
+      parts.push(`sumber: ${srcTags.join(', ')}`);
+    }
     if (resultsCreated > 0 || resultsUpdated > 0) {
       parts.push(`${resultsCreated} hasil baru, ${resultsUpdated} hasil diperbarui`);
     }
@@ -2357,19 +3017,36 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       parts.push('jadwal/pengaturan diperbarui');
     }
 
-    const log = externalSyncClient.recordLog({
-      direction,
-      event: direction === 'INBOUND' ? 'inbound_handover' : 'pull_merge',
-      status: 'success',
-      participantCount: incomingParticipants.length,
-      infoItemCount: incomingInfo.length,
-      message: `Serah terima data (${direction}) selesai: ${parts.join(', ')}.`
-    });
+    const message = `Serah terima data (${direction}) selesai: ${parts.join(', ')}.`;
+    const shouldRecordLog = !(options?.silentIfNoChange && !hasAnyMutation);
+    const log = shouldRecordLog
+      ? externalSyncClient.recordLog({
+          direction,
+          event: direction === 'INBOUND' ? 'inbound_handover' : 'pull_merge',
+          status: 'success',
+          participantCount: incomingParticipants.length,
+          infoItemCount: incomingInfo.length,
+          message,
+        })
+      : {
+          id: `NOOP-${Date.now().toString().slice(-6)}`,
+          timestamp: new Date().toISOString(),
+          direction,
+          event: 'periodic_auto_pull',
+          status: 'success' as const,
+          participantCount: incomingParticipants.length,
+          infoItemCount: incomingInfo.length,
+          message,
+        };
 
+    const examinedSummary = buildExaminedSummary(this.students, this.results);
     return {
       status: 'success',
       created,
       updated,
+      sourceCounts,
+      sourceBreakdown: buildSyncedSourceBreakdown(this.students),
+      examinedSummary,
       resultsCreated,
       resultsUpdated,
       questionsCreated,
@@ -2377,6 +3054,8 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       infoMerged,
       configUpdated,
       totalStudents: this.students.length,
+      totalExamined: examinedSummary.totalExamined,
+      totalUnexamined: examinedSummary.totalUnexamined,
       totalResults: this.results.length,
       totalQuestions: this.questions.length,
       log,
@@ -2384,21 +3063,106 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     };
   }
 
+  public updateExternalFinalTicket(payload: Record<string, unknown>) {
+    const resolvedStatus =
+      resolveExternalFinalTicketStatus(payload) ??
+      normalizeFinalTicketStatus(payload['status'] ?? payload['statusTiketFinal'] ?? payload['action'], 'TERKUNCI');
+
+    const rawList =
+      payload['list'] ||
+      payload['targets'] ||
+      payload['ids'] ||
+      payload['idList'] ||
+      payload['tokens'] ||
+      payload['participants'] ||
+      payload['students'];
+
+    if (rawList === 'ALL' || payload['all'] === true || Array.isArray(rawList)) {
+      const res = this.bulkFinalTicket(
+        rawList === 'ALL' || payload['all'] === true ? 'ALL' : (rawList as StudentTargetInput[]),
+        resolvedStatus
+      );
+      if (res.status === 'success') {
+        externalSyncClient.recordLog({
+          direction: 'INBOUND',
+          event: `external_ticket_${resolvedStatus.toLowerCase()}`,
+          status: 'success',
+          participantCount: res.matchedCount || 0,
+          infoItemCount: 0,
+          message: `OSN Bot & Command Center mengubah akses Babak Final (${res.matchedCount} peserta -> ${resolvedStatus}).`,
+        });
+      }
+      return res;
+    }
+
+    const singleTarget: StudentTargetInput = {
+      idSiswa: typeof payload['idSiswa'] === 'string' ? payload['idSiswa'] : undefined,
+      idPeserta: typeof payload['idPeserta'] === 'string' ? payload['idPeserta'] : undefined,
+      tokenAkses:
+        typeof payload['tokenAkses'] === 'string'
+          ? payload['tokenAkses']
+          : typeof payload['token'] === 'string'
+            ? payload['token']
+            : undefined,
+      noWa:
+        typeof payload['noWa'] === 'string'
+          ? payload['noWa']
+          : typeof payload['nomorWa'] === 'string'
+            ? payload['nomorWa']
+            : undefined,
+      namaAnak:
+        typeof payload['namaAnak'] === 'string'
+          ? payload['namaAnak']
+          : typeof payload['namaSiswa'] === 'string'
+            ? payload['namaSiswa']
+            : undefined,
+      rowIndex: payload['rowIndex'] !== undefined ? Number(payload['rowIndex']) : undefined,
+    };
+
+    const res = this.toggleStudentFinalTicket(singleTarget, resolvedStatus);
+    if (res.status === 'success') {
+      externalSyncClient.recordLog({
+        direction: 'INBOUND',
+        event: `external_ticket_${resolvedStatus.toLowerCase()}`,
+        status: 'success',
+        participantCount: 1,
+        infoItemCount: 0,
+        message: `OSN Bot & Command Center mengubah akses Babak Final ${res.student?.namaAnak || ''} -> ${resolvedStatus}.`,
+      });
+    }
+    return res;
+  }
+
   public async triggerRealtimeSyncPush(event: string, subsetTokens?: string[]) {
     try {
-      const hasSubset = Boolean(subsetTokens && subsetTokens.length > 0);
+      const tokenSet = new Set(
+        (subsetTokens || []).map(t => String(t || '').trim().toUpperCase()).filter(Boolean)
+      );
+      const hasSubset = tokenSet.size > 0;
       const targetStudents = hasSubset
-        ? this.students.filter(s => subsetTokens!.includes(s.tokenAkses))
+        ? this.students.filter(s => tokenSet.has(String(s.tokenAkses || '').trim().toUpperCase()))
         : this.students;
       const effectiveStudents = targetStudents.length > 0 ? targetStudents : this.students;
+      const syncedAllResults = syncResultsFinalTicketStatus(this.results, this.students);
       const targetResults = hasSubset
-        ? this.results.filter(r => subsetTokens!.includes(r.tokenAkses))
-        : this.results;
+        ? syncedAllResults.filter(r => tokenSet.has(String(r.tokenAkses || '').trim().toUpperCase()))
+        : syncedAllResults;
       const participants = mapStudentsToExternalParticipants(
         effectiveStudents,
-        this.results,
+        syncedAllResults,
         this.config
       );
+      const unexaminedParticipants = mapUnexaminedParticipantsForBot(
+        this.students,
+        syncedAllResults,
+        this.config
+      );
+      const certificates = buildExternalCertificates(
+        effectiveStudents,
+        targetResults.length > 0 ? targetResults : syncedAllResults,
+        this.getPuspresnasAppUrl()
+      );
+      const sanitizedResults = sanitizeResultsForExternalSync(targetResults);
       const infoItems = buildExternalInfoItems(
         this.config,
         {
@@ -2408,22 +3172,39 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
         },
         this.externalInfoItems
       );
-      const res = await externalSyncClient.pushWebhook(
-        this.externalSyncSettings,
-        event,
-        participants,
-        infoItems,
-        effectiveStudents,
-        sanitizeResultsForExternalSync(targetResults)
-      );
-      return res.log;
+      const [botRes] = await Promise.all([
+        externalSyncClient.pushWebhook(
+          this.externalSyncSettings,
+          event,
+          participants,
+          infoItems,
+          effectiveStudents,
+          sanitizedResults,
+          certificates,
+          unexaminedParticipants
+        ),
+        externalSyncClient.pushToPuspresnas(
+          this.externalSyncSettings,
+          event,
+          participants,
+          effectiveStudents,
+          sanitizedResults,
+          certificates,
+          infoItems
+        ),
+      ]);
+      return botRes.log;
     } catch {
       return null;
     }
   }
 
   public async pushAllDataToExternalApp(event = 'manual_full_sync') {
-    const participants = mapStudentsToExternalParticipants(this.students, this.results, this.config);
+    const syncedResults = syncResultsFinalTicketStatus(this.results, this.students);
+    const participants = mapStudentsToExternalParticipants(this.students, syncedResults, this.config);
+    const unexaminedParticipants = mapUnexaminedParticipantsForBot(this.students, syncedResults, this.config);
+    const certificates = buildExternalCertificates(this.students, syncedResults, this.getPuspresnasAppUrl());
+    const sanitizedResults = sanitizeResultsForExternalSync(syncedResults);
     const infoItems = buildExternalInfoItems(
       this.config,
       {
@@ -2433,57 +3214,403 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       },
       this.externalInfoItems
     );
-    const res = await externalSyncClient.pushWebhook(
-      this.externalSyncSettings,
-      event,
-      participants,
-      infoItems,
-      this.students,
-      sanitizeResultsForExternalSync(this.results)
-    );
+    const [res, puspLog] = await Promise.all([
+      externalSyncClient.pushWebhook(
+        this.externalSyncSettings,
+        event,
+        participants,
+        infoItems,
+        this.students,
+        sanitizedResults,
+        certificates,
+        unexaminedParticipants
+      ),
+      externalSyncClient.pushToPuspresnas(
+        this.externalSyncSettings,
+        event,
+        participants,
+        this.students,
+        sanitizedResults,
+        certificates,
+        infoItems
+      ),
+    ]);
     return {
       status: res.log.status === 'error' ? 'error' : 'success',
       syncStatus: res.log.status,
       authBridgeBlocked: res.authBridgeBlocked,
       webhookUrl: this.externalSyncSettings.webhookUrl,
+      unexaminedCount: unexaminedParticipants.length,
       message: res.log.message,
       log: res.log,
+      puspresnasLog: puspLog,
       sync: externalSyncClient.getStatusSummary(this.externalSyncSettings)
     };
   }
 
-  public async pullDataFromExternalApp() {
-    const pullResult = await externalSyncClient.pullFromExport(this.externalSyncSettings);
-    if (!pullResult.ok) {
+  public async syncPuspresnasNow(event = 'manual_puspresnas_sync') {
+    const syncedResults = syncResultsFinalTicketStatus(this.results, this.students);
+    const participants = mapStudentsToExternalParticipants(this.students, syncedResults, this.config);
+    const certificates = buildExternalCertificates(this.students, syncedResults, this.getPuspresnasAppUrl());
+    const sanitizedResults = sanitizeResultsForExternalSync(syncedResults);
+    const infoItems = buildExternalInfoItems(
+      this.config,
+      {
+        totalStudents: this.students.length,
+        totalResults: this.results.length,
+        totalQuestions: this.questions.length,
+      },
+      this.externalInfoItems
+    );
+    const log = await externalSyncClient.pushToPuspresnas(
+      this.externalSyncSettings,
+      event,
+      participants,
+      this.students,
+      sanitizedResults,
+      certificates,
+      infoItems
+    );
+    return {
+      status: log.status === 'error' ? 'error' : 'success',
+      message: log.message,
+      totalParticipants: participants.length,
+      totalCertificates: certificates.length,
+      log,
+      sync: externalSyncClient.getStatusSummary(this.externalSyncSettings),
+    };
+  }
+
+  private async pullPreviousPublishIfConfigured() {
+    const prevUrl = String(process.env['PREVIOUS_PUBLISH_EXPORT_URL'] || '').trim();
+    if (!prevUrl || this.initializedFromExistingStore) return;
+    try {
+      const pullResult = await externalSyncClient.pullFromExport({
+        ...this.externalSyncSettings,
+        exportUrl: prevUrl,
+      });
+      if (pullResult.ok) {
+        this.applyExternalSyncPayload(
+          {
+            participants: pullResult.participants,
+            results: pullResult.results,
+            questions: pullResult.questions,
+            infoItems: pullResult.infoItems,
+            schedules: pullResult.schedules,
+            publicConfig: pullResult.publicConfig,
+            config: pullResult.config,
+          },
+          'PULL'
+        );
+      }
+    } catch {
+      // Non-blocking additive fallback
+    }
+  }
+
+  public startPeriodicAutoSync(intervalMs = 45_000) {
+    if (this.autoSyncIntervalId) return;
+
+    const runTwoWayCycle = async (phase: 'startup' | 'periodic') => {
+      if (this.externalSyncSettings.enabled !== false) {
+        // 1) Automatically PULL manual, automated, and formatted saved contacts from OSN Bot & Command Center
+        await this.pullDataFromExternalApp({ background: true });
+        // 2) Automatically PUSH updated CBT roster & follow-up queue back to OSN Bot & Puspresnas
+        await this.triggerRealtimeSyncPush(
+          phase === 'startup' ? 'startup_auto_2way_sync' : 'periodic_auto_2way_sync'
+        );
+      } else if (this.externalSyncSettings.puspresnas?.autoSync !== false) {
+        await this.syncPuspresnasNow(
+          phase === 'startup' ? 'startup_auto_sync' : 'periodic_auto_sync'
+        );
+      }
+    };
+
+    const initTimer = setTimeout(() => {
+      void this.pullPreviousPublishIfConfigured();
+      void runTwoWayCycle('startup');
+    }, 2500);
+    if (typeof initTimer.unref === 'function') initTimer.unref();
+
+    this.autoSyncIntervalId = setInterval(() => {
+      void runTwoWayCycle('periodic');
+    }, intervalMs);
+    if (typeof this.autoSyncIntervalId.unref === 'function') {
+      this.autoSyncIntervalId.unref();
+    }
+  }
+
+  public async pullDataFromExternalApp(options?: { background?: boolean; includeAll?: boolean }) {
+    if (options?.background && this.isAutoPullInFlight) {
       return {
-        status: pullResult.log.status === 'error' ? 'error' : 'warning',
-        syncStatus: pullResult.log.status,
-        authBridgeBlocked: pullResult.authBridgeBlocked,
-        exportUrl: pullResult.exportUrl,
-        message: pullResult.log.message,
-        log: pullResult.log,
-        sync: externalSyncClient.getStatusSummary(this.externalSyncSettings)
+        status: 'success',
+        skipped: true,
+        authBridgeBlocked: false,
+        exportUrl: this.externalSyncSettings.exportUrl,
+        message: 'Auto-pull sebelumnya masih berjalan.',
+        sync: externalSyncClient.getStatusSummary(this.externalSyncSettings),
       };
     }
 
-    const applied = this.applyExternalSyncPayload(
-      {
-        participants: pullResult.participants,
-        results: pullResult.results,
-        questions: pullResult.questions,
-        infoItems: pullResult.infoItems,
-        schedules: pullResult.schedules,
-        publicConfig: pullResult.publicConfig,
-        config: pullResult.config,
-      },
-      'PULL'
-    );
+    this.isAutoPullInFlight = true;
+    try {
+      const pullResult = await externalSyncClient.pullFromExport(this.externalSyncSettings, {
+        background: options?.background === true,
+      });
+      if (!pullResult.ok) {
+        return {
+          status: pullResult.log.status === 'error' ? 'error' : 'warning',
+          syncStatus: pullResult.log.status,
+          authBridgeBlocked: pullResult.authBridgeBlocked,
+          exportUrl: pullResult.exportUrl,
+          message: pullResult.log.message,
+          log: pullResult.log,
+          sync: externalSyncClient.getStatusSummary(this.externalSyncSettings)
+        };
+      }
+
+      const applied = this.applyExternalSyncPayload(
+        {
+          participants: pullResult.participants,
+          results: pullResult.results,
+          questions: pullResult.questions,
+          infoItems: pullResult.infoItems,
+          schedules: pullResult.schedules,
+          publicConfig: pullResult.publicConfig,
+          config: pullResult.config,
+        },
+        'PULL',
+        {
+          silentIfNoChange: options?.background === true,
+          includeDeleted: options?.includeAll === true,
+        }
+      );
+
+      return {
+        ...applied,
+        authBridgeBlocked: false,
+        exportUrl: pullResult.exportUrl,
+        sync: externalSyncClient.getStatusSummary(this.externalSyncSettings)
+      };
+    } finally {
+      this.isAutoPullInFlight = false;
+    }
+  }
+
+  public exportStudentContactsTxt(params?: {
+    stage?: string;
+    includeFictitious?: boolean;
+    deduplicate?: boolean;
+  }) {
+    const rawStage = String(params?.stage || 'ALL').trim();
+    let stageFilter: ContactExamStageFilter = 'ALL';
+    if (rawStage === 'ANY_EXAM' || rawStage === 'NOT_YET') {
+      stageFilter = rawStage;
+    } else if (rawStage.toLowerCase().includes('simulasi')) {
+      stageFilter = 'Simulasi Ujian';
+    } else if (rawStage.toLowerCase().includes('final')) {
+      stageFilter = 'Babak Final';
+    } else if (rawStage.toLowerCase().includes('penyisihan')) {
+      stageFilter = 'Babak Penyisihan';
+    }
+
+    return buildContactNumbersTxtExport(this.students, this.results, stageFilter, {
+      includeFictitious: params?.includeFictitious !== false,
+      deduplicate: params?.deduplicate !== false,
+    });
+  }
+
+  public updateStudentNisn(params: {
+    idSiswa?: string;
+    tokenAkses?: string;
+    token?: string;
+    namaAnak?: string;
+    nama?: string;
+    noWa?: string;
+    nisn?: string;
+  }): {
+    ok: boolean;
+    statusCode: number;
+    status: 'success' | 'error';
+    message: string;
+    nisn?: string;
+    student?: Student;
+  } {
+    this.reloadIfExternalFileChanged();
+    const cleaned = String(params.nisn || '')
+      .trim()
+      .replace(/[\s.-]+/g, '')
+      .toUpperCase();
+    if (!cleaned) {
+      return {
+        ok: false,
+        statusCode: 400,
+        status: 'error',
+        message: 'NISN / Nomor Induk Siswa wajib diisi sebelum melanjutkan proses closing.',
+      };
+    }
+    if (!/^[A-Z0-9]{4,20}$/.test(cleaned)) {
+      return {
+        ok: false,
+        statusCode: 400,
+        status: 'error',
+        message: 'Format NISN / Nomor Induk Siswa tidak valid (minimal 4 hingga 20 digit/karakter).',
+      };
+    }
+
+    const namaLookup = params.namaAnak || params.nama;
+    const tokenLookup = params.tokenAkses || params.token;
+    let idx = findStudentIndexByTarget(this.students, {
+      idSiswa: params.idSiswa,
+      tokenAkses: tokenLookup,
+      namaAnak: namaLookup,
+      noWa: params.noWa,
+    });
+    if (idx < 0 && namaLookup && params.noWa) {
+      const matched = findStudentByNameAndPhone(this.students, namaLookup, params.noWa);
+      if (matched) {
+        idx = this.students.findIndex((s) => s.idSiswa === matched.idSiswa);
+      }
+    }
+    if (idx < 0) {
+      return {
+        ok: false,
+        statusCode: 404,
+        status: 'error',
+        message: 'Data peserta tidak ditemukan di database.',
+      };
+    }
+
+    const stu = this.students[idx];
+    const changed = (stu.nisn || '') !== cleaned;
+    stu.nisn = cleaned;
+    if (changed) {
+      this.saveToFile();
+      void this.triggerRealtimeSyncPush('nisn_diperbarui', [stu.tokenAkses]);
+    }
 
     return {
-      ...applied,
-      authBridgeBlocked: false,
-      exportUrl: pullResult.exportUrl,
-      sync: externalSyncClient.getStatusSummary(this.externalSyncSettings)
+      ok: true,
+      statusCode: 200,
+      status: 'success',
+      message: `NISN / Nomor Induk Siswa (${cleaned}) berhasil tercatat dan disinkronkan.`,
+      nisn: cleaned,
+      student: stu,
+    };
+  }
+
+  public async generateStudentPuspresnasDoc(params: {
+    docType: PuspresnasDocType;
+    idSiswa?: string;
+    tokenAkses?: string;
+    token?: string;
+    namaAnak?: string;
+    nama?: string;
+    noWa?: string;
+    nisn?: string;
+    mataPelajaran?: string;
+    allowAdminBypassClosing?: boolean;
+  }): Promise<{
+    ok: boolean;
+    statusCode: number;
+    message?: string;
+    pdfBytes?: Uint8Array;
+    fileName?: string;
+    mataPelajaran?: string;
+  }> {
+    this.reloadIfExternalFileChanged();
+    const namaLookup = params.namaAnak || params.nama;
+    const tokenLookup = params.tokenAkses || params.token;
+
+    let idx = findStudentIndexByTarget(this.students, {
+      idSiswa: params.idSiswa,
+      tokenAkses: tokenLookup,
+      namaAnak: namaLookup,
+      noWa: params.noWa,
+    });
+    if (idx < 0 && namaLookup && params.noWa) {
+      const matched = findStudentByNameAndPhone(this.students, namaLookup, params.noWa);
+      if (matched) {
+        idx = this.students.findIndex((s) => s.idSiswa === matched.idSiswa);
+      }
+    }
+
+    if (idx < 0) {
+      return {
+        ok: false,
+        statusCode: 404,
+        message: 'Data peserta tidak ditemukan di database.',
+      };
+    }
+
+    const stu = this.students[idx];
+    const requestedMapel = params.mataPelajaran && params.mataPelajaran.trim()
+      ? canonicalizeSubjectKey(params.mataPelajaran)
+      : undefined;
+    const defaultSubjects = parseStudentSubjects(stu.pilihanMapel);
+    const resolvedMapel = requestedMapel || defaultSubjects[0] || 'Matematika';
+
+    if (!params.allowAdminBypassClosing) {
+      const ticketState = requestedMapel
+        ? getFinalTicketStatusForSubject(stu, requestedMapel)
+        : getFinalTicketStatusForSubject(stu);
+      if (ticketState !== 'AKTIF_LUNAS') {
+        return {
+          ok: false,
+          statusCode: 403,
+          message: requestedMapel
+            ? `Akses Dokumen Puspresnas untuk mapel ${requestedMapel} hanya tersedia bagi peserta yang sudah closing (AKTIF_LUNAS) pada mapel ${requestedMapel}.`
+            : 'Akses Dokumen Puspresnas hanya tersedia khusus bagi peserta yang sudah melakukan closing (Status Tiket Final: AKTIF_LUNAS).',
+        };
+      }
+    }
+
+    const cleanNisn = String(params.nisn || '')
+      .trim()
+      .replace(/[\s.-]+/g, '')
+      .toUpperCase();
+    if (cleanNisn && /^[A-Z0-9]{4,20}$/.test(cleanNisn) && cleanNisn !== (stu.nisn || '')) {
+      stu.nisn = cleanNisn;
+      this.saveToFile();
+      void this.triggerRealtimeSyncPush('nisn_diperbarui', [stu.tokenAkses]);
+    }
+
+    const slugName = String(stu.namaAnak || 'Peserta')
+      .trim()
+      .replace(/[^a-zA-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    const slugMapel = String(resolvedMapel)
+      .trim()
+      .replace(/[^a-zA-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    const safeToken = String(stu.tokenAkses || stu.idSiswa || 'OSN')
+      .trim()
+      .replace(/[^a-zA-Z0-9_-]+/g, '');
+
+    if (params.docType === 'laporan_analisis') {
+      const pdfBytes = await generatePersonalizedLaporanAnalisisPdf(stu, this.results, {
+        nisnOverride: cleanNisn || undefined,
+        mataPelajaran: resolvedMapel,
+      });
+      return {
+        ok: true,
+        statusCode: 200,
+        pdfBytes,
+        mataPelajaran: resolvedMapel,
+        fileName: `Laporan_Analisis_Capaian_Akademik_${slugName}_${slugMapel}_${safeToken}.pdf`,
+      };
+    }
+
+    const pdfBytes = await generatePersonalizedSuratKeteranganPdf(stu, this.results, {
+      nisnOverride: cleanNisn || undefined,
+      mataPelajaran: resolvedMapel,
+    });
+    return {
+      ok: true,
+      statusCode: 200,
+      pdfBytes,
+      mataPelajaran: resolvedMapel,
+      fileName: `Surat_Keterangan_Kurasi_Puspresnas_${slugName}_${slugMapel}_${safeToken}.pdf`,
     };
   }
 }

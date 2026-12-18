@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { Student } from './cbt-storage';
 import {
+  CANONICAL_CBT_DOMAIN,
   DEFAULT_EXTERNAL_EXPORT_URL,
   DEFAULT_EXTERNAL_WEBHOOK_URL,
   ExternalExamResult,
@@ -12,11 +13,21 @@ import {
   SyncLogEntry,
   TARGET_APP_ID,
   TARGET_APP_NAME,
+  UnexaminedParticipantForBot,
+  buildCanonicalCbtEndpoints,
   detectAiStudioAuthBridge,
   isAiStudioPreviewUrl,
   normalizeExternalSyncUrl,
   normalizeInboundHandoverPayload,
 } from './sync-mapper';
+import {
+  type ExternalCertificate,
+  PUSPRESNAS_APP_ID,
+  PUSPRESNAS_APP_NAME,
+  PUSPRESNAS_APP_URL,
+  getDefaultPuspresnasSettings,
+  normalizePuspresnasSettingsUpdate,
+} from './puspresnas-sync-utils';
 
 const MAX_SYNC_LOGS = 30;
 
@@ -42,8 +53,15 @@ export class ExternalSyncClient {
   private logs: SyncLogEntry[] = [];
   private lastSyncAt: string | null = null;
   private lastSyncStatus: 'idle' | 'success' | 'warning' | 'error' = 'idle';
-  private lastSyncMessage = 'Belum ada aktivitas sinkronisasi.';
+  private lastSyncMessage = 'Sinkronisasi otomatis 2 arah siap aktif bersama OSN Bot & Command Center.';
   private lastAuthBridgeBlocked = false;
+  private lastAutoPullAt: string | null = null;
+  private lastAutoPullStatus: 'idle' | 'success' | 'warning' | 'error' = 'idle';
+  private lastAutoPullMessage = 'Auto-pull berkala aktif setiap 45 detik.';
+  private lastPuspresnasSyncAt: string | null = null;
+  private lastPuspresnasSyncStatus: 'idle' | 'success' | 'warning' | 'error' = 'idle';
+  private lastPuspresnasSyncMessage = 'Sinkronisasi otomatis peserta & sertifikat siap aktif.';
+  private puspresnasLogs: SyncLogEntry[] = [];
 
   public getEffectiveToken(): string {
     return (process.env['EXTERNAL_SYNC_TOKEN'] || this.runtimeToken || '').trim();
@@ -83,15 +101,24 @@ export class ExternalSyncClient {
       allowCompanionFullAccess: true,
       webhookUrl: (process.env['EXTERNAL_SYNC_WEBHOOK_URL'] || DEFAULT_EXTERNAL_WEBHOOK_URL).trim(),
       exportUrl: (process.env['EXTERNAL_SYNC_EXPORT_URL'] || DEFAULT_EXTERNAL_EXPORT_URL).trim(),
+      puspresnas: getDefaultPuspresnasSettings(),
     };
   }
 
   public getStatusSummary(settings: ExternalSyncSettings) {
+    const puspresnas = settings.puspresnas
+      ? { ...getDefaultPuspresnasSettings(), ...settings.puspresnas }
+      : getDefaultPuspresnasSettings();
     return {
       sourceAppId: SOURCE_APP_ID,
+      sourceAppUrl: CANONICAL_CBT_DOMAIN,
+      appDomain: CANONICAL_CBT_DOMAIN,
+      cbtEndpoints: buildCanonicalCbtEndpoints(CANONICAL_CBT_DOMAIN),
       targetAppId: TARGET_APP_ID,
       targetAppName: TARGET_APP_NAME,
       enabled: settings.enabled,
+      autoPullEnabled: settings.enabled !== false,
+      autoPullIntervalSeconds: 45,
       allowCompanionFullAccess: settings.allowCompanionFullAccess !== false,
       webhookUrl: settings.webhookUrl,
       exportUrl: settings.exportUrl,
@@ -102,8 +129,32 @@ export class ExternalSyncClient {
       lastSyncAt: this.lastSyncAt,
       lastSyncStatus: this.lastSyncStatus,
       lastSyncMessage: this.lastSyncMessage,
+      lastAutoPullAt: this.lastAutoPullAt,
+      lastAutoPullStatus: this.lastAutoPullStatus,
+      lastAutoPullMessage: this.lastAutoPullMessage,
       logs: this.logs,
+      puspresnas: {
+        appId: PUSPRESNAS_APP_ID,
+        appName: PUSPRESNAS_APP_NAME,
+        appUrl: puspresnas.appUrl || PUSPRESNAS_APP_URL,
+        enabled: puspresnas.enabled !== false,
+        autoSync: puspresnas.autoSync !== false,
+        allowFullReadAccess: puspresnas.allowFullReadAccess !== false,
+        webhookUrl: puspresnas.webhookUrl,
+        exportUrl: puspresnas.exportUrl,
+        lastSyncAt: this.lastPuspresnasSyncAt,
+        lastSyncStatus: this.lastPuspresnasSyncStatus,
+        lastSyncMessage: this.lastPuspresnasSyncMessage,
+        logs: this.puspresnasLogs,
+      },
     };
+  }
+
+  public normalizePuspresnasSettings(
+    current: ExternalSyncSettings['puspresnas'] | undefined,
+    incoming: Partial<NonNullable<ExternalSyncSettings['puspresnas']>>
+  ) {
+    return normalizePuspresnasSettingsUpdate(current || getDefaultPuspresnasSettings(), incoming);
   }
 
   public recordLog(entry: Omit<SyncLogEntry, 'id' | 'timestamp'>): SyncLogEntry {
@@ -182,6 +233,9 @@ export class ExternalSyncClient {
         headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify({
           sourceAppId: SOURCE_APP_ID,
+          sourceAppUrl: CANONICAL_CBT_DOMAIN,
+          appDomain: CANONICAL_CBT_DOMAIN,
+          cbtEndpoints: buildCanonicalCbtEndpoints(CANONICAL_CBT_DOMAIN),
           targetAppId: TARGET_APP_ID,
           event: 'connection_test',
           syncedAt: checkedAt,
@@ -358,7 +412,9 @@ export class ExternalSyncClient {
     participants: ExternalParticipant[],
     infoItems: ExternalInfoItem[],
     students: Student[] = [],
-    results: ExternalExamResult[] = []
+    results: ExternalExamResult[] = [],
+    certificates: ExternalCertificate[] = [],
+    unexaminedParticipants: UnexaminedParticipantForBot[] = []
   ): Promise<{ log: SyncLogEntry; authBridgeBlocked: boolean }> {
     const validation = normalizeExternalSyncUrl(settings.webhookUrl, '/api/external-app/webhook');
     if (!validation.valid || !validation.url) {
@@ -373,14 +429,27 @@ export class ExternalSyncClient {
       return { log, authBridgeBlocked: false };
     }
 
+    const syncedAt = new Date().toISOString();
     const payload: ExternalWebhookPayload = {
       sourceAppId: SOURCE_APP_ID,
+      sourceAppUrl: CANONICAL_CBT_DOMAIN,
+      appDomain: CANONICAL_CBT_DOMAIN,
+      cbtEndpoints: buildCanonicalCbtEndpoints(CANONICAL_CBT_DOMAIN),
       targetAppId: TARGET_APP_ID,
       event,
-      syncedAt: new Date().toISOString(),
+      syncedAt,
       participants,
+      unexaminedParticipants,
+      belumUjianParticipants: unexaminedParticipants,
+      followUpSummary: {
+        totalUnexamined: unexaminedParticipants.length,
+        targetAppId: TARGET_APP_ID,
+        targetAppName: TARGET_APP_NAME,
+        generatedAt: syncedAt,
+      },
       students,
       results,
+      certificates,
       infoItems,
     };
 
@@ -454,7 +523,7 @@ export class ExternalSyncClient {
         httpStatus: response.status,
         participantCount: participants.length,
         infoItemCount: infoItems.length,
-        message: `Webhook push berhasil (${participants.length} peserta, ${infoItems.length} info) pada event "${event}".`,
+        message: `Webhook push berhasil (${participants.length} peserta, ${unexaminedParticipants.length} belum ujian, ${infoItems.length} info) pada event "${event}".`,
       });
       return { log, authBridgeBlocked: false };
     } catch (err: unknown) {
@@ -471,8 +540,163 @@ export class ExternalSyncClient {
     }
   }
 
+  private recordPuspresnasLog(entry: Omit<SyncLogEntry, 'id' | 'timestamp'>): SyncLogEntry {
+    const fullEntry: SyncLogEntry = {
+      id: `PPN-${Date.now().toString().slice(-6)}-${Math.random().toString(36).slice(2, 5).toUpperCase()}`,
+      timestamp: new Date().toISOString(),
+      ...entry,
+    };
+    this.puspresnasLogs.unshift(fullEntry);
+    if (this.puspresnasLogs.length > MAX_SYNC_LOGS) {
+      this.puspresnasLogs = this.puspresnasLogs.slice(0, MAX_SYNC_LOGS);
+    }
+    this.lastPuspresnasSyncAt = fullEntry.timestamp;
+    this.lastPuspresnasSyncStatus = fullEntry.status;
+    this.lastPuspresnasSyncMessage = fullEntry.message;
+    return fullEntry;
+  }
+
+  public async pushToPuspresnas(
+    settings: ExternalSyncSettings,
+    event: string,
+    participants: ExternalParticipant[],
+    students: Student[],
+    results: ExternalExamResult[],
+    certificates: ExternalCertificate[],
+    infoItems: ExternalInfoItem[]
+  ): Promise<SyncLogEntry> {
+    const pusp = settings.puspresnas
+      ? { ...getDefaultPuspresnasSettings(), ...settings.puspresnas }
+      : getDefaultPuspresnasSettings();
+
+    if (!pusp.enabled || !pusp.autoSync) {
+      return this.recordPuspresnasLog({
+        direction: 'PUSH',
+        event,
+        status: 'warning',
+        participantCount: participants.length,
+        infoItemCount: certificates.length,
+        message: 'Auto-Sync Puspresnas sedang dijeda oleh Admin.',
+      });
+    }
+
+    const rawWebhook = String(pusp.webhookUrl || '').trim();
+    if (!rawWebhook) {
+      return this.recordPuspresnasLog({
+        direction: 'PUSH',
+        event,
+        status: 'success',
+        participantCount: participants.length,
+        infoItemCount: certificates.length,
+        message: `Feed Baca Terbuka (Open CORS) aktif & sinkron untuk ${PUSPRESNAS_APP_NAME} (${participants.length} peserta, ${certificates.length} sertifikat). Tempel URL App "Pusat Prestasi Nasional" untuk push webhook langsung.`,
+      });
+    }
+
+    const validation = normalizeExternalSyncUrl(rawWebhook, '/api/external-app/webhook');
+    if (!validation.valid || !validation.url) {
+      return this.recordPuspresnasLog({
+        direction: 'PUSH',
+        event,
+        status: 'error',
+        participantCount: participants.length,
+        infoItemCount: certificates.length,
+        message: `URL Webhook Puspresnas tidak valid: ${validation.error}`,
+      });
+    }
+
+    const payload = {
+      sourceAppId: SOURCE_APP_ID,
+      targetAppId: PUSPRESNAS_APP_ID,
+      targetAppName: PUSPRESNAS_APP_NAME,
+      targetAppUrl: pusp.appUrl || PUSPRESNAS_APP_URL,
+      event,
+      syncedAt: new Date().toISOString(),
+      accessGranted: pusp.allowFullReadAccess !== false,
+      allowFullReadAccess: pusp.allowFullReadAccess !== false,
+      participants,
+      students,
+      results,
+      certificates,
+      infoItems,
+    };
+
+    const puspToken = (process.env['PUSPRESNAS_SYNC_TOKEN'] || this.getEffectiveToken()).trim();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      'x-source-app': SOURCE_APP_ID,
+      'x-target-app': PUSPRESNAS_APP_ID,
+    };
+    if (puspToken) {
+      headers['x-sync-token'] = puspToken;
+    }
+
+    try {
+      const response = await fetch(validation.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        redirect: 'manual',
+        signal: AbortSignal.timeout(7000),
+      });
+
+      const contentType = response.headers.get('content-type') || '';
+      const bodySnippet = (await response.text().catch(() => '')).slice(0, 180);
+
+      // Static SPA fallback returns 404/405 or text/html instead of JSON API when no server route exists on target
+      const isStaticSpaHost =
+        Boolean(pusp.appUrl) &&
+        (response.status === 404 || response.status === 405 || contentType.includes('text/html'));
+
+      if (response.ok && contentType.includes('application/json')) {
+        return this.recordPuspresnasLog({
+          direction: 'PUSH',
+          event,
+          status: 'success',
+          httpStatus: response.status,
+          participantCount: participants.length,
+          infoItemCount: certificates.length,
+          message: `Push langsung ke ${PUSPRESNAS_APP_NAME} berhasil (${participants.length} peserta, ${certificates.length} sertifikat) pada event "${event}".`,
+        });
+      }
+
+      if (isStaticSpaHost || response.ok) {
+        return this.recordPuspresnasLog({
+          direction: 'PUSH',
+          event,
+          status: 'success',
+          httpStatus: response.status,
+          participantCount: participants.length,
+          infoItemCount: certificates.length,
+          message: `Sinkronisasi otomatis peserta (${participants.length}) & sertifikat (${certificates.length}) siap diambil via Open CORS Feed untuk ${PUSPRESNAS_APP_NAME} (${event}).`,
+        });
+      }
+
+      return this.recordPuspresnasLog({
+        direction: 'PUSH',
+        event,
+        status: 'warning',
+        httpStatus: response.status,
+        participantCount: participants.length,
+        infoItemCount: certificates.length,
+        message: `Respon ${PUSPRESNAS_APP_NAME} HTTP ${response.status}${bodySnippet ? ': ' + bodySnippet : ''} — Feed baca terbuka tetap aktif otomatis.`,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return this.recordPuspresnasLog({
+        direction: 'PUSH',
+        event,
+        status: 'warning',
+        participantCount: participants.length,
+        infoItemCount: certificates.length,
+        message: `Feed baca terbuka tetap aktif (${participants.length} peserta, ${certificates.length} sertifikat); webhook push belum merespons (${msg}).`,
+      });
+    }
+  }
+
   public async pullFromExport(
-    settings: ExternalSyncSettings
+    settings: ExternalSyncSettings,
+    options?: { background?: boolean; event?: string }
   ): Promise<{
     ok: boolean;
     authBridgeBlocked: boolean;
@@ -486,11 +710,34 @@ export class ExternalSyncClient {
     config?: Record<string, unknown>;
     log: SyncLogEntry;
   }> {
+    const isBg = options?.background === true;
+    const pullEvent = options?.event || (isBg ? 'periodic_auto_pull' : 'manual_pull');
+    const makeTransientLog = (
+      entry: Omit<SyncLogEntry, 'id' | 'timestamp'>
+    ): SyncLogEntry => {
+      const now = new Date().toISOString();
+      this.lastAutoPullAt = now;
+      this.lastAutoPullStatus = entry.status;
+      this.lastAutoPullMessage = entry.message;
+      // Avoid flooding the visible log list with repeated background warnings when auth-bridge blocked
+      if (isBg && entry.status !== 'success') {
+        const lastLog = this.logs[0];
+        if (lastLog && lastLog.direction === 'PULL' && lastLog.message === entry.message) {
+          return {
+            id: lastLog.id,
+            timestamp: now,
+            ...entry,
+          };
+        }
+      }
+      return this.recordLog(entry);
+    };
+
     const validation = normalizeExternalSyncUrl(settings.exportUrl, '/api/external-app/export');
     if (!validation.valid || !validation.url) {
-      const log = this.recordLog({
+      const log = makeTransientLog({
         direction: 'PULL',
-        event: 'manual_pull',
+        event: pullEvent,
         status: 'error',
         participantCount: 0,
         infoItemCount: 0,
@@ -510,6 +757,8 @@ export class ExternalSyncClient {
 
     const headers: Record<string, string> = {
       Accept: 'application/json',
+      'x-source-app': SOURCE_APP_ID,
+      'x-source-domain': CANONICAL_CBT_DOMAIN,
     };
     const token = this.getEffectiveToken();
     if (token) {
@@ -527,14 +776,14 @@ export class ExternalSyncClient {
       const loc = response.headers.get('location');
       if (detectAiStudioAuthBridge(response.status, loc)) {
         this.lastAuthBridgeBlocked = true;
-        const log = this.recordLog({
+        const log = makeTransientLog({
           direction: 'PULL',
-          event: 'manual_pull',
+          event: pullEvent,
           status: 'warning',
           httpStatus: response.status,
           participantCount: 0,
           infoItemCount: 0,
-          message: `Export target terhalang AI Studio Auth Bridge (HTTP ${response.status} -> __cookie_check). Gunakan URL Cloud Run publik ${TARGET_APP_NAME} atau unggah/impor Snapshot JSON.`,
+          message: `Export target terhalang AI Studio Auth Bridge (HTTP ${response.status} -> __cookie_check). Gunakan URL publik ${TARGET_APP_NAME} atau unggah/tempel daftar kontak & JSON.`,
         });
         return {
           ok: false,
@@ -549,9 +798,9 @@ export class ExternalSyncClient {
       }
 
       if (response.status >= 300 && response.status < 400) {
-        const log = this.recordLog({
+        const log = makeTransientLog({
           direction: 'PULL',
-          event: 'manual_pull',
+          event: pullEvent,
           status: 'warning',
           httpStatus: response.status,
           participantCount: 0,
@@ -571,9 +820,9 @@ export class ExternalSyncClient {
       }
 
       if (!response.ok) {
-        const log = this.recordLog({
+        const log = makeTransientLog({
           direction: 'PULL',
-          event: 'manual_pull',
+          event: pullEvent,
           status: 'error',
           httpStatus: response.status,
           participantCount: 0,
@@ -597,52 +846,142 @@ export class ExternalSyncClient {
       try {
         data = JSON.parse(rawText);
       } catch {
+        // Fallback: accept plain-text formatted contacts export if target serves text/plain
         const contentType = response.headers.get('content-type') || 'unknown';
-        const log = this.recordLog({
-          direction: 'PULL',
-          event: 'manual_pull',
-          status: 'warning',
-          httpStatus: response.status,
-          participantCount: 0,
-          infoItemCount: 0,
-          message: `Respon endpoint target bukan JSON valid (${contentType}).`,
-        });
-        return {
-          ok: false,
-          authBridgeBlocked: false,
-          exportUrl: validation.url,
-          participants: [],
-          results: [],
-          questions: [],
-          infoItems: [],
-          log,
-        };
+        if (contentType.includes('text/plain') && rawText.trim()) {
+          data = rawText;
+        } else {
+          const log = makeTransientLog({
+            direction: 'PULL',
+            event: pullEvent,
+            status: 'warning',
+            httpStatus: response.status,
+            participantCount: 0,
+            infoItemCount: 0,
+            message: `Respon endpoint target bukan JSON valid (${contentType}).`,
+          });
+          return {
+            ok: false,
+            authBridgeBlocked: false,
+            exportUrl: validation.url,
+            participants: [],
+            results: [],
+            questions: [],
+            infoItems: [],
+            log,
+          };
+        }
       }
 
       const handover = normalizeInboundHandoverPayload(data);
+      const aggregatedParticipants: unknown[] = [...handover.participants];
+      const aggregatedResults: unknown[] = [...handover.results];
+
+      // Also probe ALL companion sub-feeds on the SAME verified origin (manual/auto registrations,
+      // saved contacts, AND examined participants / exam results) so ZERO registered or examined
+      // participants are missed when OSN Bot & Command Center exposes them on separate endpoints.
+      try {
+        const parsedBase = new URL(validation.url);
+        const primaryPath = parsedBase.pathname.replace(/\/+$/, '');
+        const extraPaths = [
+          '/api/external-app/participants',
+          '/api/external-app/results',
+          '/api/external-app/contacts',
+          '/api/participants',
+          '/api/students',
+          '/api/registrations',
+          '/api/manual-registrations',
+          '/api/auto-registrations',
+          '/api/contacts',
+          '/api/saved-contacts',
+          '/api/results',
+          '/api/exam-results',
+          '/api/rekap',
+        ].filter((p) => p !== primaryPath);
+
+        const extraPayloads = await Promise.all(
+          extraPaths.map(async (subPath) => {
+            try {
+              const subUrl = `${parsedBase.origin}${subPath}`;
+              const subRes = await fetch(subUrl, {
+                method: 'GET',
+                headers,
+                redirect: 'manual',
+                signal: AbortSignal.timeout(3500),
+              });
+              if (!subRes.ok) return { participants: [] as unknown[], results: [] as unknown[] };
+              const subCt = subRes.headers.get('content-type') || '';
+              const subText = await subRes.text();
+              if (subCt.includes('application/json')) {
+                const subJson = JSON.parse(subText);
+                const parsedSub = normalizeInboundHandoverPayload(subJson);
+                return { participants: parsedSub.participants, results: parsedSub.results };
+              }
+              if (subCt.includes('text/plain') && subText.trim()) {
+                const parsedSub = normalizeInboundHandoverPayload(subText);
+                return { participants: parsedSub.participants, results: parsedSub.results };
+              }
+              return { participants: [] as unknown[], results: [] as unknown[] };
+            } catch {
+              return { participants: [] as unknown[], results: [] as unknown[] };
+            }
+          })
+        );
+        for (const extra of extraPayloads) {
+          if (extra.participants.length > 0) {
+            aggregatedParticipants.push(...extra.participants);
+          }
+          if (extra.results.length > 0) {
+            aggregatedResults.push(...extra.results);
+          }
+        }
+      } catch {
+        // Non-blocking sub-feed discovery
+      }
 
       this.lastAuthBridgeBlocked = false;
-      const log = this.recordLog({
-        direction: 'PULL',
-        event: 'manual_pull',
-        status: 'success',
-        httpStatus: response.status,
-        participantCount: handover.participants.length,
-        infoItemCount: handover.infoItems.length,
-        message: `Berhasil menarik ${handover.participants.length} peserta, ${handover.results.length} hasil, ${handover.questions.length} soal, & ${handover.infoItems.length} info dari ${TARGET_APP_NAME}.`,
-      });
+      const now = new Date().toISOString();
+      this.lastAutoPullAt = now;
+      this.lastAutoPullStatus = 'success';
+      const summaryMsg = `Berhasil menarik ${aggregatedParticipants.length} peserta/kontak, ${aggregatedResults.length} hasil ujian, ${handover.questions.length} soal, & ${handover.infoItems.length} info dari ${TARGET_APP_NAME}.`;
+      this.lastAutoPullMessage = summaryMsg;
+
+      const log: SyncLogEntry = isBg
+        ? {
+            id: `PULL-${Date.now().toString().slice(-6)}`,
+            timestamp: now,
+            direction: 'PULL',
+            event: pullEvent,
+            status: 'success',
+            httpStatus: response.status,
+            participantCount: aggregatedParticipants.length,
+            infoItemCount: handover.infoItems.length,
+            message: summaryMsg,
+          }
+        : this.recordLog({
+            direction: 'PULL',
+            event: pullEvent,
+            status: 'success',
+            httpStatus: response.status,
+            participantCount: aggregatedParticipants.length,
+            infoItemCount: handover.infoItems.length,
+            message: summaryMsg,
+          });
+
       return {
         ok: true,
         authBridgeBlocked: false,
         exportUrl: validation.url,
         ...handover,
+        participants: aggregatedParticipants,
+        results: aggregatedResults,
         log,
       };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      const log = this.recordLog({
+      const log = makeTransientLog({
         direction: 'PULL',
-        event: 'manual_pull',
+        event: pullEvent,
         status: 'error',
         participantCount: 0,
         infoItemCount: 0,

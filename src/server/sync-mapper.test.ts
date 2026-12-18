@@ -6,6 +6,7 @@ import {
   detectAiStudioAuthBridge,
   isAiStudioPreviewUrl,
   mapStudentsToExternalParticipants,
+  mapUnexaminedParticipantsForBot,
   mergeIncomingExternalParticipants,
   mergeIncomingInfoItems,
   mergeIncomingQuestions,
@@ -182,6 +183,12 @@ test('buildExternalExportPayload strips secret API keys and exam duration (waktu
   assert.equal(payload.questions.length, 1);
   assert.equal(payload.summary.totalFinalPaid, 1);
   assert.equal(payload.summary.totalSimulasiSelesai, 1);
+  assert.equal(payload.summary.totalUnexamined, 1);
+  assert.equal(payload.summary.totalBelumUjian, 1);
+  assert.equal(payload.unexaminedParticipants.length, 1);
+  assert.equal(payload.unexaminedParticipants[0].idPeserta, 'STU-002');
+  assert.equal(payload.unexaminedParticipants[0].nomorWaE164, '+6281234567802');
+  assert.equal(payload.unexaminedParticipants[0].statusUjian, 'BELUM_UJIAN_BABAK_APAPUN');
 
   for (const r of payload.results) {
     assert.equal('waktuDetik' in r, false);
@@ -249,6 +256,21 @@ test('mergeIncomingExternalParticipants upserts existing and inserts new student
   const newCitra = merged.students.find((s) => s.idSiswa === 'BOT-999');
   assert.equal(newCitra?.namaAnak, 'CITRA DEWI');
   assert.equal(newCitra?.noWa, '6281999888777');
+  assert.equal(typeof newCitra?.rowIndex, 'number');
+
+  // Verify locking back from OSN Bot & Command Center also works!
+  const relocked = mergeIncomingExternalParticipants(merged.students, [
+    {
+      idPeserta: 'STU-001',
+      statusTiketFinal: 'TERKUNCI',
+    },
+    {
+      idPeserta: 'STU-002',
+      ticketFinalLunas: false,
+    },
+  ]);
+  assert.equal(relocked.students.find((s) => s.idSiswa === 'STU-001')?.statusTiketFinal, 'TERKUNCI');
+  assert.equal(relocked.students.find((s) => s.idSiswa === 'STU-002')?.statusTiketFinal, 'TERKUNCI');
 });
 
 test('mergeIncomingInfoItems upserts by id without duplicates', () => {
@@ -368,3 +390,148 @@ test('mergeIncomingScheduleConfig updates schedule fields while protecting GEMIN
   assert.equal(res.config.JADWAL_PENYISIHAN_MULAI, '2026-08-01T08:00');
   assert.equal(res.config.GEMINI_API_KEY, 'SUPER_SECRET_KEY_SHOULD_NOT_LEAK');
 });
+
+test('mapUnexaminedParticipantsForBot returns only real registered students who have not taken any exam stage', () => {
+  const mixedStudents: Student[] = [
+    ...mockStudents,
+    {
+      idSiswa: 'SISWA-DUMMY-01',
+      timestampDaftar: '2026-04-03 10:00:00',
+      emailWali: 'dummy@example.com',
+      namaWali: 'DUMMY WALI',
+      noWa: '081999000111',
+      namaAnak: 'DUMMY ANAK',
+      namaSekolah: 'SD Dummy',
+      alamat: 'Jl. Dummy',
+      kota: 'JAKARTA',
+      kategoriKelas: 'KATEGORI B (SD/MI)',
+      pilihanMapel: 'Matematika',
+      tokenAkses: 'OSN-DUMMY1',
+      kuotaTerpakai: 0,
+      batasKuota: 2,
+      statusTiketFinal: 'TERKUNCI',
+      isFictitious: true,
+    },
+    {
+      idSiswa: 'STU-003',
+      timestampDaftar: '2026-04-04 11:00:00',
+      emailWali: 'rina@example.com',
+      namaWali: 'RINA WATI',
+      noWa: '085612345678',
+      namaAnak: 'CINDY KARTIKA',
+      namaSekolah: 'SDN 5 Bandung',
+      alamat: 'Jl. Braga',
+      kota: 'BANDUNG',
+      kategoriKelas: 'KATEGORI B (SD/MI)',
+      pilihanMapel: 'IPA',
+      tokenAkses: 'OSN-2026C3',
+      kuotaTerpakai: 0,
+      batasKuota: 2,
+      statusTiketFinal: 'TERKUNCI',
+    },
+  ];
+
+  const unexamined = mapUnexaminedParticipantsForBot(mixedStudents, mockResults, mockConfig);
+  assert.equal(unexamined.length, 2);
+  assert.deepEqual(
+    unexamined.map((p) => p.idPeserta),
+    ['STU-002', 'STU-003']
+  );
+  assert.equal(unexamined[1].nomorWaE164, '+6285612345678');
+  assert.equal(unexamined[1].sudahUjianBabakApapun, false);
+  assert.equal(unexamined[1].totalUjianSelesai, 0);
+  assert.equal(unexamined[1].followUpPriority, 'HIGH');
+
+  const withFictitious = mapUnexaminedParticipantsForBot(mixedStudents, mockResults, mockConfig, {
+    includeFictitious: true,
+  });
+  assert.equal(withFictitious.length, 3);
+});
+
+test('validateExternalSyncUrl allows https://ujiancbt.ai.studio and published *.ai.studio domains while blocking editor URLs', () => {
+  assert.equal(validateExternalSyncUrl('https://ujiancbt.ai.studio/').valid, true);
+  assert.equal(validateExternalSyncUrl('https://ujiancbt.ai.studio/api/external-app/export').valid, true);
+  assert.equal(validateExternalSyncUrl('https://osnbot.ai.studio/api/external-app/webhook').valid, true);
+  assert.equal(validateExternalSyncUrl('https://ai.studio/apps/57949ba7-42ed-4f68-a6a6-b5311e7d8fdc').valid, false);
+  assert.equal(validateExternalSyncUrl('https://aistudio.google.com/apps').valid, false);
+});
+
+test('buildExternalExportPayload exposes canonical https://ujiancbt.ai.studio domain and sourceBreakdown', () => {
+  const payload = buildExternalExportPayload(mockStudents, mockResults, mockQuestions, mockConfig);
+  assert.equal(payload.appDomain, 'https://ujiancbt.ai.studio');
+  assert.equal(payload.sourceAppUrl, 'https://ujiancbt.ai.studio');
+  assert.equal(payload.cbtEndpoints.loginUrl, 'https://ujiancbt.ai.studio/');
+  assert.equal(payload.cbtEndpoints.handoverPush, 'https://ujiancbt.ai.studio/api/external-app/handover');
+  assert.equal(payload.cbtEndpoints.contactsSync, 'https://ujiancbt.ai.studio/api/external-app/contacts');
+  assert.equal(payload.summary.sourceBreakdown.total, 2);
+});
+
+test('mergeIncomingExternalParticipants preserves subjects, NISN, deduplicates 08 vs 628, and ingests manual/auto/saved contacts', () => {
+  const baseWithNisn: Student[] = [
+    {
+      ...mockStudents[0],
+      nisn: '0012345678',
+      pilihanMapel: 'Bahasa Inggris',
+    },
+  ];
+
+  const payload = normalizeInboundHandoverPayload({
+    manualRegistrations: [
+      {
+        // Same student as mockStudents[0] with 08 phone format and an extra subject -> must NOT duplicate and must preserve NISN & Bahasa Inggris!
+        namaAnak: 'AHMAD FAUZAN',
+        noWa: '081234567801',
+        pilihanMapel: 'Matematika',
+      },
+      {
+        namaAnak: 'REZA MANUAL',
+        namaWali: 'PAK BUDI',
+        noWa: '081277778888',
+        namaSekolah: 'SDN 7 Jakarta',
+        pilihanMapel: 'IPA',
+      },
+    ],
+    autoRegistrations: [
+      {
+        namaAnak: 'SALSABILA AUTO',
+        noWa: '+62 813-5555-6666',
+        namaSekolah: 'SMPN 3 Bekasi',
+        pilihanMapel: 'Bahasa Indonesia',
+      },
+    ],
+    savedContacts: [
+      {
+        jid: '6285699990000@s.whatsapp.net',
+        savedName: 'OSN - KAYLA PUTRI - MI NURUL HUDA - MTK, IPA - BOGOR',
+      },
+    ],
+  });
+
+  const merged = mergeIncomingExternalParticipants(baseWithNisn, payload.participants, 2);
+  assert.equal(merged.updated, 1);
+  assert.equal(merged.created, 3);
+  assert.equal(merged.students.length, 4);
+
+  const ahmad = merged.students.find((s) => s.idSiswa === 'STU-001');
+  assert.equal(ahmad?.nisn, '0012345678');
+  assert.equal(ahmad?.pilihanMapel, 'Bahasa Inggris, Matematika');
+  assert.ok(ahmad?.kuotaPerMapel && 'Bahasa Inggris' in ahmad.kuotaPerMapel && 'Matematika' in ahmad.kuotaPerMapel);
+
+  const reza = merged.students.find((s) => s.namaAnak === 'REZA MANUAL');
+  assert.equal(reza?.sumberDaftar, 'MANUAL');
+  assert.equal(reza?.noWa, '6281277778888');
+
+  const salsa = merged.students.find((s) => s.namaAnak === 'SALSABILA AUTO');
+  assert.equal(salsa?.sumberDaftar, 'OTOMATIS');
+  assert.equal(salsa?.kategoriKelas, 'KATEGORI C (SMP/MTs)');
+
+  const kayla = merged.students.find((s) => s.namaAnak === 'KAYLA PUTRI');
+  assert.equal(kayla?.sumberDaftar, 'KONTAK_TERSIMPAN');
+  assert.equal(kayla?.namaSekolah, 'MI NURUL HUDA');
+  assert.equal(kayla?.kategoriKelas, 'KATEGORI B (SD/MI)');
+  assert.equal(kayla?.pilihanMapel, 'Matematika, IPA');
+  assert.equal(kayla?.kota, 'BOGOR');
+  assert.equal(kayla?.noWa, '6285699990000');
+});
+
+

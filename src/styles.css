@@ -33,3 +33,27 @@ body.StrictAntiCheat.WindowBlurred #examMainScreen {
   background: #ffffff;
   overflow: hidden;
 }
+
+.puspresnas-protected-surface {
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+@media print {
+  [data-testid="puspresnas-preview-modal"][data-protected="true"],
+  [data-testid="puspresnas-preview-modal"][data-protected="true"] * {
+    visibility: hidden !important;
+    display: none !important;
+  }
+
+  body.PuspresnasPreviewProtected::after {
+    content: "Pencetakan & tangkapan layar Dokumen Resmi Puspresnas dinonaktifkan pada mode Preview Layar Peserta.";
+    display: block;
+    padding: 48px 24px;
+    text-align: center;
+    font-size: 16px;
+    font-weight: 800;
+    color: #0f172a;
+  }
+}

@@ -1,5 +1,5 @@
 import { Injectable, inject } from '@angular/core';
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpHeaders, HttpResponse } from '@angular/common/http';
 import { Observable } from 'rxjs';
 
 export interface Question {
@@ -22,6 +22,14 @@ export interface Question {
   bobot: number;
 }
 
+export interface ClosingBonusItem {
+  id: string;
+  title: string;
+  badge: string;
+  description: string;
+  url: string;
+}
+
 export interface Student {
   idSiswa: string;
   timestampDaftar: string;
@@ -39,7 +47,10 @@ export interface Student {
   tokenAkses: string;
   kuotaTerpakai: number;
   batasKuota: number;
+  kuotaPerMapel?: Record<string, number>;
   statusTiketFinal: 'AKTIF_LUNAS' | 'TERKUNCI';
+  tiketFinalPerMapel?: Record<string, 'AKTIF_LUNAS' | 'TERKUNCI'>;
+  nisn?: string;
   rowIndex?: number;
   jenisUjian?: string;
   mataPelajaran?: string;
@@ -47,6 +58,10 @@ export interface Student {
   antiCheatEnabled?: boolean;
   predikatJuara?: string;
   predikatJuaraAdmin?: string;
+  isFictitious?: boolean;
+  closingBonuses?: ClosingBonusItem[];
+  sumberDaftar?: 'CBT_PORTAL' | 'MANUAL' | 'OTOMATIS' | 'KONTAK_TERSIMPAN';
+  catatanKontak?: string;
 }
 
 export interface ExamResult {
@@ -67,9 +82,30 @@ export interface ExamResult {
   pelanggaranTab: number;
   namaWali?: string;
   noWa?: string;
+  nisn?: string;
   statusTiketFinal?: string;
   predikatJuara?: string;
   predikatJuaraAdmin?: string;
+  isFictitious?: boolean;
+}
+
+export interface EditableResultPayload {
+  rowIndex?: number;
+  idHasil?: string;
+  namaAnak?: string;
+  namaSekolah?: string;
+  kota?: string;
+  kategoriKelas?: string;
+  jenisUjian?: string;
+  mataPelajaran?: string;
+  nilaiAkhir?: number;
+  totalBenar?: number;
+  totalSalah?: number;
+  waktuDetik?: number;
+  pelanggaranTab?: number;
+  predikatJuara?: string;
+  predikatJuaraAdmin?: string;
+  statusTiketFinal?: 'AKTIF_LUNAS' | 'TERKUNCI' | string;
 }
 
 export interface SystemConfig {
@@ -96,6 +132,19 @@ export interface SystemConfig {
 })
 export class CbtService {
   private http = inject(HttpClient);
+  private adminSessionToken = '';
+
+  setAdminSessionToken(token: string) {
+    this.adminSessionToken = String(token || '').trim();
+  }
+
+  clearAdminSessionToken() {
+    this.adminSessionToken = '';
+  }
+
+  hasAdminSessionToken(): boolean {
+    return this.adminSessionToken.length > 0;
+  }
 
   getPublicConfig(): Observable<any> {
     return this.http.get('/api/config/public');
@@ -144,34 +193,88 @@ export class CbtService {
   }
 
   getAdminData(): Observable<any> {
-    return this.http.get('/api/admin/data');
+    const headers = new HttpHeaders({
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Pragma: 'no-cache',
+    });
+    return this.http.get(`/api/admin/data?_t=${Date.now()}`, { headers });
   }
 
-  updateSingleResult(data: {
-    rowIndex: number;
-    idHasil?: string;
-    nilaiAkhir: number;
-    totalBenar: number;
-    totalSalah: number;
-    waktuDetik: number;
+  updateSingleResult(data: EditableResultPayload): Observable<any> {
+    const headers = this.adminSessionToken
+      ? new HttpHeaders({ Authorization: `Bearer ${this.adminSessionToken}` })
+      : new HttpHeaders();
+    return this.http.post('/api/admin/results/update', data, { headers });
+  }
+
+  checkStudentFinalStatus(payload: {
+    idSiswa?: string;
+    token?: string;
+    tokenAkses?: string;
+    nama?: string;
+    noWa?: string;
   }): Observable<any> {
-    return this.http.post('/api/admin/results/update', data);
+    return this.http.post('/api/students/check-final-status', payload);
   }
 
-  toggleStudentFinalTicket(rowIndex: number): Observable<any> {
-    return this.http.post('/api/admin/students/toggle-final', { rowIndex });
+  toggleStudentFinalTicket(
+    target:
+      | number
+      | string
+      | {
+          idSiswa?: string;
+          tokenAkses?: string;
+          rowIndex?: number;
+          status?: 'AKTIF_LUNAS' | 'TERKUNCI';
+          mataPelajaran?: string;
+        }
+  ): Observable<any> {
+    if (typeof target === 'object' && target !== null) {
+      return this.http.post('/api/admin/students/toggle-final', target);
+    }
+    if (typeof target === 'string') {
+      return this.http.post('/api/admin/students/toggle-final', { tokenAkses: target });
+    }
+    return this.http.post('/api/admin/students/toggle-final', { rowIndex: target });
   }
 
-  bulkFinalTicket(list: any, status: string): Observable<any> {
-    return this.http.post('/api/admin/students/bulk-final', { list, status });
+  bulkFinalTicket(
+    list: any,
+    status: string,
+    extra?: { ids?: string[]; tokens?: string[]; targets?: any[] }
+  ): Observable<any> {
+    return this.http.post('/api/admin/students/bulk-final', { list, status, ...(extra || {}) });
   }
 
-  resetQuota(mode: 'MASSAL' | 'INDIVIDU', targetId?: string): Observable<any> {
-    return this.http.post('/api/admin/students/reset-quota', { mode, targetId });
+  resetQuota(mode: 'MASSAL' | 'INDIVIDU', targetId?: string, mataPelajaran?: string): Observable<any> {
+    return this.http.post('/api/admin/students/reset-quota', { mode, targetId, mataPelajaran });
+  }
+
+  exportAdminContacts(params: {
+    stage: string;
+    includeFictitious: boolean;
+    deduplicate?: boolean;
+  }): Observable<any> {
+    const query = new URLSearchParams({
+      stage: params.stage || 'ALL',
+      includeFictitious: String(params.includeFictitious),
+      deduplicate: String(params.deduplicate !== false),
+      format: 'json',
+    });
+    return this.http.get(`/api/admin/students/export-contacts?${query.toString()}`);
   }
 
   updateStudent(payload: any): Observable<any> {
     return this.http.post('/api/admin/students/update', payload);
+  }
+
+  setStudentFinalAward(payload: {
+    idSiswa?: string;
+    tokenAkses?: string;
+    rowIndex?: number;
+    award: string;
+  }): Observable<any> {
+    return this.http.post('/api/admin/students/set-award', payload);
   }
 
   saveQuestion(question: Partial<Question>): Observable<any> {
@@ -194,12 +297,32 @@ export class CbtService {
     return this.http.post('/api/admin/results/seed-fictitious', { count });
   }
 
-  deleteStudent(idSiswa: string, tokenAkses?: string, rowIndex?: number): Observable<any> {
-    return this.http.post('/api/admin/students/delete', { idSiswa, tokenAkses, rowIndex });
+  deleteFictitiousData(): Observable<any> {
+    return this.http.post('/api/admin/fictitious/delete', {});
   }
 
-  deleteStudentsBulk(idList: string[]): Observable<any> {
-    return this.http.post('/api/admin/students/delete-bulk', { idList });
+  deleteStudent(
+    idSiswa: string,
+    tokenAkses?: string,
+    rowIndex?: number,
+    extra?: { namaAnak?: string; noWa?: string }
+  ): Observable<any> {
+    return this.http.post('/api/admin/students/delete', {
+      idSiswa,
+      tokenAkses,
+      rowIndex,
+      ...(extra || {}),
+    });
+  }
+
+  deleteStudentsBulk(
+    idList: string[],
+    targets?: { idSiswa?: string; tokenAkses?: string; rowIndex?: number; namaAnak?: string; noWa?: string }[]
+  ): Observable<any> {
+    return this.http.post('/api/admin/students/delete-bulk', {
+      idList,
+      ...(Array.isArray(targets) && targets.length > 0 ? { targets } : {}),
+    });
   }
 
   deleteQuestion(idSoal: string): Observable<any> {
@@ -227,11 +350,21 @@ export class CbtService {
   }
 
   exportFullBackup(): Observable<any> {
-    return this.http.get('/api/admin/backup/export');
+    const headers = new HttpHeaders({
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Pragma: 'no-cache',
+      ...(this.adminSessionToken
+        ? { Authorization: `Bearer ${this.adminSessionToken}` }
+        : {}),
+    });
+    return this.http.get(`/api/admin/backup/export?_t=${Date.now()}`, { headers });
   }
 
   restoreFullBackup(data: any): Observable<any> {
-    return this.http.post('/api/admin/backup/restore', data);
+    const headers = this.adminSessionToken
+      ? new HttpHeaders({ Authorization: `Bearer ${this.adminSessionToken}` })
+      : new HttpHeaders();
+    return this.http.post('/api/admin/backup/restore', data, { headers });
   }
 
   generateAiStimulusImage(payload: { provider: string; prompt: string; apiKey?: string; idSoal?: string }): Observable<any> {
@@ -275,6 +408,168 @@ export class CbtService {
   importExternalSyncSnapshot(payload: Record<string, any> | unknown[]): Observable<any> {
     return this.http.post('/api/admin/sync/import-snapshot', payload);
   }
+
+  updatePuspresnasSyncConfig(payload: {
+    enabled?: boolean;
+    autoSync?: boolean;
+    allowFullReadAccess?: boolean;
+    appUrl?: string;
+    webhookUrl?: string;
+    exportUrl?: string;
+    baseUrl?: string;
+  }): Observable<any> {
+    return this.http.post('/api/admin/puspresnas/config', payload);
+  }
+
+  syncPuspresnasNow(): Observable<any> {
+    return this.http.post('/api/admin/puspresnas/sync', {});
+  }
+
+  previewPuspresnasDocument(payload: {
+    docType: 'surat_keterangan' | 'laporan_analisis';
+    idSiswa?: string;
+    tokenAkses?: string;
+    namaAnak?: string;
+    noWa?: string;
+    nisn?: string;
+    mataPelajaran?: string;
+  }): Observable<{
+    status: string;
+    docType: 'surat_keterangan' | 'laporan_analisis';
+    mataPelajaran?: string;
+    title: string;
+    pageCount: number;
+    pdfBase64?: string;
+    pages?: string[];
+  }> {
+    return this.http.post<{
+      status: string;
+      docType: 'surat_keterangan' | 'laporan_analisis';
+      mataPelajaran?: string;
+      title: string;
+      pageCount: number;
+      pdfBase64?: string;
+      pages?: string[];
+    }>('/api/students/puspresnas-docs/preview', payload);
+  }
+
+  updateStudentNisn(payload: {
+    idSiswa?: string;
+    tokenAkses?: string;
+    namaAnak?: string;
+    noWa?: string;
+    nisn: string;
+  }): Observable<{
+    status: string;
+    message: string;
+    nisn?: string;
+    student?: Student;
+  }> {
+    return this.http.post<{
+      status: string;
+      message: string;
+      nisn?: string;
+      student?: Student;
+    }>('/api/students/update-nisn', payload);
+  }
+
+  downloadAdminPuspresnasDoc(payload: {
+    docType: 'surat_keterangan' | 'laporan_analisis';
+    idSiswa?: string;
+    tokenAkses?: string;
+    namaAnak?: string;
+    noWa?: string;
+    nisn?: string;
+    mataPelajaran?: string;
+  }): Observable<HttpResponse<Blob>> {
+    const headers = this.adminSessionToken
+      ? new HttpHeaders({ Authorization: `Bearer ${this.adminSessionToken}` })
+      : new HttpHeaders();
+    return this.http.post('/api/admin/puspresnas-docs/download', payload, {
+      headers,
+      responseType: 'blob',
+      observe: 'response',
+    });
+  }
+
+  getWaCsAiKnowledgeMeta(): Observable<{
+    status: string;
+    syncedConfig: {
+      rekeningPembayaran: string;
+      waAdminFinal: string;
+      durasiUjianMenit: string;
+      batasKuotaUjian: string;
+    };
+    documents: KnowledgeBaseDocMeta[];
+  }> {
+    return this.http.get<any>(`/api/admin/knowledge-base/wa-cs-ai/meta?_t=${Date.now()}`, {
+      headers: new HttpHeaders({
+        'Cache-Control': 'no-cache, no-store, must-revalidate',
+        Pragma: 'no-cache',
+      }),
+    });
+  }
+
+  previewWaCsAiKnowledgePdf(docId: KnowledgeBaseDocId): Observable<{
+    status: string;
+    docId: KnowledgeBaseDocId;
+    docCode: string;
+    title: string;
+    fileName: string;
+    pageCount: number;
+    pages?: string[];
+    pdfBase64?: string;
+  }> {
+    const headers = this.adminSessionToken
+      ? new HttpHeaders({ Authorization: `Bearer ${this.adminSessionToken}` })
+      : new HttpHeaders();
+    return this.http.post<any>(
+      '/api/admin/knowledge-base/wa-cs-ai/preview',
+      { docId },
+      { headers }
+    );
+  }
+
+  downloadWaCsAiKnowledgePdf(
+    docId: KnowledgeBaseDocId
+  ): Observable<HttpResponse<Blob>> {
+    const pathMap: Record<KnowledgeBaseDocId, string> = {
+      'pendaftaran-final': '/api/knowledge-base/wa-cs-ai/pendaftaran-final.pdf',
+      'pembayaran-exclusive-puspresnas':
+        '/api/knowledge-base/wa-cs-ai/pembayaran-exclusive-puspresnas.pdf',
+      'panduan-cek-lolos-juara': '/api/knowledge-base/wa-cs-ai/panduan-cek-lolos-juara.pdf',
+      'panduan-pendaftaran-login-cbt-anticheat':
+        '/api/knowledge-base/wa-cs-ai/panduan-pendaftaran-login-cbt-anticheat.pdf',
+      'kemitraan-sekolah-esertifikat-bonus-privasi':
+        '/api/knowledge-base/wa-cs-ai/kemitraan-sekolah-esertifikat-bonus-privasi.pdf',
+    };
+    const basePath = pathMap[docId] || '/api/knowledge-base/wa-cs-ai/pendaftaran-final.pdf';
+    return this.http.get(`${basePath}?download=1&_t=${Date.now()}`, {
+      responseType: 'blob',
+      observe: 'response',
+    });
+  }
+}
+
+export type KnowledgeBaseDocId =
+  | 'pendaftaran-final'
+  | 'pembayaran-exclusive-puspresnas'
+  | 'panduan-cek-lolos-juara'
+  | 'panduan-pendaftaran-login-cbt-anticheat'
+  | 'kemitraan-sekolah-esertifikat-bonus-privasi';
+
+export interface KnowledgeBaseDocMeta {
+  id: KnowledgeBaseDocId;
+  docCode: string;
+  version: string;
+  issuedDate: string;
+  fileName: string;
+  title: string;
+  subtitle: string;
+  downloadUrl: string;
+  inlineUrl: string;
+  keyFacts: { label: string; value: string }[];
+  chapters: { number: string; title: string; summary: string }[];
 }
 
 export interface ExternalSyncDiagnostic {
@@ -310,9 +605,14 @@ export interface ExternalSyncStatusResponse {
   status: string;
   sync: {
     sourceAppId: string;
+    sourceAppUrl?: string;
+    appDomain?: string;
+    cbtEndpoints?: Record<string, string>;
     targetAppId: string;
     targetAppName?: string;
     enabled: boolean;
+    autoPullEnabled?: boolean;
+    autoPullIntervalSeconds?: number;
     allowCompanionFullAccess?: boolean;
     webhookUrl: string;
     exportUrl: string;
@@ -323,13 +623,39 @@ export interface ExternalSyncStatusResponse {
     lastSyncAt: string | null;
     lastSyncStatus: 'idle' | 'success' | 'warning' | 'error';
     lastSyncMessage: string;
+    lastAutoPullAt?: string | null;
+    lastAutoPullStatus?: 'idle' | 'success' | 'warning' | 'error';
+    lastAutoPullMessage?: string;
     logs: ExternalSyncLog[];
+    puspresnas?: {
+      appId: string;
+      appName: string;
+      appUrl: string;
+      enabled: boolean;
+      autoSync: boolean;
+      allowFullReadAccess: boolean;
+      webhookUrl: string;
+      exportUrl: string;
+      lastSyncAt: string | null;
+      lastSyncStatus: 'idle' | 'success' | 'warning' | 'error';
+      lastSyncMessage: string;
+      logs: ExternalSyncLog[];
+    };
   };
   datasetSummary: {
     totalStudents: number;
     totalResults: number;
     totalQuestions: number;
     totalInfoItems: number;
+    totalExamined?: number;
+    totalUnexamined?: number;
+    sourceBreakdown?: {
+      total: number;
+      manual: number;
+      otomatis: number;
+      kontakTersimpan: number;
+      cbtPortal: number;
+    };
   };
 }
 

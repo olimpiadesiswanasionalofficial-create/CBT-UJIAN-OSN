@@ -8,26 +8,67 @@ import {
   computed,
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { ReactiveFormsModule, FormBuilder, Validators, FormArray, FormGroup } from '@angular/forms';
+import { ReactiveFormsModule, FormBuilder, Validators, FormArray, FormGroup, FormControl } from '@angular/forms';
+import { MatIconModule } from '@angular/material/icon';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
-import { CbtService, Question, Student, ExamResult, SystemConfig, ExternalSyncDiagnostic, ExternalSyncStatusResponse, formatWaktuDaftar, hitungRekapUjian } from './services/cbt';
+import { CbtService, ClosingBonusItem, EditableResultPayload, KnowledgeBaseDocId, KnowledgeBaseDocMeta, Question, Student, ExamResult, SystemConfig, ExternalSyncDiagnostic, ExternalSyncStatusResponse, formatWaktuDaftar, hitungRekapUjian } from './services/cbt';
 import { MetaPixelService } from './services/meta-pixel.service';
 import { FINAL_TICKET_PRICE_IDR, OFFICIAL_FINAL_TICKET_BANK, shouldTrackFinalPurchase } from './services/meta-pixel-events';
 import { BRAND_LOGOS, WA_TEMPLATES } from './constants/brand';
+import {
+  CLOSING_BONUS_CATALOG,
+  MANDATORY_WA_NOTICE_TEXT,
+  OFFICIAL_WA_CHANNEL_INVITE_TEXT,
+  OFFICIAL_WA_CHANNEL_URL,
+  OFFICIAL_WA_GROUP_URL,
+  PRIVACY_POLICY_META,
+  PUSPRESNAS_DOCS_CLOSING_META,
+} from './constants/community';
+import {
+  ContactExamStageFilter,
+  buildContactNumbersTxtExport,
+  buildStudentCompletedStagesMap,
+  doesStudentMatchExamStageFilter,
+} from './utils/contact-export';
+import {
+  PENDING_AWARD_CERT_LOCK_MESSAGE,
+  canUserEditCertificateAward,
+  getStudentCertificateDownloadGuard,
+  normalizeOfficialFinalAward,
+  resolveFinalCertificateAwardLabel,
+} from './utils/certificate-award';
 import { countAnsweredQuestions, shouldAutoPromptFinishExam } from './utils/exam-completion';
-import * as XLSX from 'xlsx';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
-import html2canvas from 'html2canvas-pro';
-import * as QRCode from 'qrcode';
+import {
+  PuspresnasPreviewDocType,
+  PuspresnasPreviewViewMode,
+  PuspresnasPreviewZoomMode,
+  PuspresnasSidebarTab,
+  buildPuspresnasPreviewCacheKey,
+  clampPreviewPageIndex,
+  getPreviewImageClass,
+  getPreviewPageWrapperClass,
+  isScreenshotShortcutEvent,
+  normalizeAndValidateNisn,
+  stepPreviewPageIndex,
+} from './utils/puspresnas-preview';
+import { renderPdfBase64ToPngDataUrls } from './utils/pdf-preview-renderer';
+import { USER_GUIDE_META, USER_GUIDE_SECTIONS, UserGuideSection } from './data/user-guide-data';
+import {
+  applyFinalTicketStatusForSubject,
+  getFinalTicketStatusForSubject,
+  getPaidFinalSubjects,
+  getQuotaMapForStudent,
+  parseStudentSubjects,
+} from '../server/subject-policy-utils';
+import { parseAndValidateBackupPayload } from '../server/backup-restore-utils';
 
 type PortalRole = 'SISWA' | 'REGISTER' | 'ADMIN';
-type AdminTab = 'REKAP' | 'PESERTA' | 'SOAL' | 'CONFIG' | 'META';
+type AdminTab = 'REKAP' | 'PESERTA' | 'SOAL' | 'CONFIG' | 'META' | 'KB_WA_CS';
 type RekapSegment = 'ALL' | 'Simulasi Ujian' | 'Babak Penyisihan' | 'Babak Final';
 
 @Component({
   selector: 'app-root',
-  imports: [CommonModule, ReactiveFormsModule],
+  imports: [CommonModule, ReactiveFormsModule, MatIconModule],
   templateUrl: './app.html',
   styleUrl: './app.css',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -97,8 +138,38 @@ export class App implements OnInit, OnDestroy {
   readonly showScheduleModal = signal<boolean>(false);
   readonly scheduleModalData = signal<{ title: string; desc: string; countdownStr: string } | null>(null);
   readonly showFinalLockedModal = signal<boolean>(false);
-  readonly finalLockedData = signal<{ studentName: string; token: string } | null>(null);
+  readonly finalLockedData = signal<{ studentName: string; token: string; mataPelajaran?: string } | null>(null);
   readonly showEditResultModal = signal<boolean>(false);
+  readonly editResultSaving = signal<boolean>(false);
+  readonly editResultError = signal<string>('');
+  readonly editResultExtraKategori = signal<string>('');
+  readonly editResultExtraMapel = signal<string>('');
+  readonly editResultKategoriOptions: readonly string[] = [
+    'KATEGORI A (PAUD/TK)',
+    'KATEGORI B (SD/MI)',
+    'KATEGORI C (SMP/MTs)',
+  ];
+  readonly editResultMapelOptions: readonly string[] = [
+    'Matematika',
+    'IPA',
+    'Bahasa Indonesia',
+    'Bahasa Inggris',
+  ];
+  readonly editResultBabakOptions: readonly string[] = [
+    'Simulasi Ujian',
+    'Babak Penyisihan',
+    'Babak Final',
+  ];
+  readonly editResultAwardOptions: readonly { value: string; label: string }[] = [
+    { value: '', label: 'Otomatis / Belum Ditetapkan' },
+    { value: 'JUARA 1', label: 'JUARA 1' },
+    { value: 'JUARA 2', label: 'JUARA 2' },
+    { value: 'JUARA 3', label: 'JUARA 3' },
+    { value: 'HARAPAN 1', label: 'HARAPAN 1' },
+    { value: 'HARAPAN 2', label: 'HARAPAN 2' },
+    { value: 'HARAPAN 3', label: 'HARAPAN 3' },
+    { value: 'FINALIS TERBAIK', label: 'FINALIS TERBAIK' },
+  ];
   readonly showAiGeneratorModal = signal<boolean>(false);
   readonly showBatchCardsModal = signal<boolean>(false);
   readonly registeredCards = signal<any[]>([]);
@@ -123,12 +194,148 @@ export class App implements OnInit, OnDestroy {
 
   // Poin 17: Modal Backup & Restore Data
   readonly showBackupModal = signal<boolean>(false);
+  readonly isExportingBackup = signal<boolean>(false);
+  readonly isRestoringBackup = signal<boolean>(false);
+  readonly backupStatusBanner = signal<{ type: 'success' | 'error'; message: string } | null>(null);
 
   // Poin 18: Modal Publik Cek Data Peserta Lolos & Data Juara (7 Kolom Sensitif Disembunyikan)
   readonly showPublicWinnersModal = signal<boolean>(false);
   readonly publicSearchKeyword = signal<string>('');
   readonly publicFilterJenjang = signal<string>('ALL');
   readonly publicFilterMapel = signal<string>('ALL');
+  readonly publicWinnersMobileView = signal<'table' | 'card'>('table');
+
+  // Community WhatsApp, Learning PDF & Closing Bonus State
+  readonly officialWaGroupUrl = OFFICIAL_WA_GROUP_URL;
+  readonly officialWaChannelUrl = OFFICIAL_WA_CHANNEL_URL;
+  readonly officialWaChannelInviteText = OFFICIAL_WA_CHANNEL_INVITE_TEXT;
+  readonly mandatoryWaNoticeText = MANDATORY_WA_NOTICE_TEXT;
+  readonly closingBonusCatalog = CLOSING_BONUS_CATALOG;
+  readonly puspresnasDocsMeta = PUSPRESNAS_DOCS_CLOSING_META;
+  readonly privacyPolicyMeta = PRIVACY_POLICY_META;
+  readonly showPrivacyPolicyModal = signal<boolean>(false);
+
+  readonly currentClosingBonuses = signal<ClosingBonusItem[]>([]);
+  readonly adminClosingBonuses = signal<ClosingBonusItem[]>([]);
+  readonly showClosingBonusModal = signal<boolean>(false);
+  readonly closingBonusStatusState = signal<'idle' | 'checking' | 'unlocked' | 'locked' | 'error'>('idle');
+  readonly closingBonusMessage = signal<string>('');
+  readonly closingBonusStudentName = signal<string>('');
+  readonly closingBonusVerifiedStudent = signal<Student | null>(null);
+  readonly closingBonusCheckForm = this.fb.group({
+    nama: ['', Validators.required],
+    noWa: ['', Validators.required],
+  });
+
+  // Closed-Only Additional Feature: Dokumen Puspresnas Preview-Only (Rp 199.000) & WA Form
+  readonly showPuspresnasDocsModal = signal<boolean>(false);
+  readonly puspresnasDocsStudent = signal<Student | null>(null);
+  readonly activePuspresnasDocType = signal<PuspresnasPreviewDocType>('surat_keterangan');
+  readonly activePuspresnasMapel = signal<string>('');
+  readonly isLoadingPuspresnasPreview = signal<PuspresnasPreviewDocType | null>(null);
+  readonly puspresnasDocPreview = signal<{
+    docType: PuspresnasPreviewDocType;
+    title: string;
+    pageCount: number;
+    pages: string[];
+  } | null>(null);
+  readonly puspresnasPreviewCache = new Map<
+    string,
+    {
+      docType: PuspresnasPreviewDocType;
+      title: string;
+      pageCount: number;
+      pages: string[];
+    }
+  >();
+  readonly puspresnasPreviewPageIndex = signal<number>(0);
+  readonly puspresnasPreviewViewMode = signal<PuspresnasPreviewViewMode>('single');
+  readonly puspresnasPreviewZoom = signal<PuspresnasPreviewZoomMode>('comfortable');
+  readonly puspresnasSidebarTab = signal<PuspresnasSidebarTab>('info');
+  readonly puspresnasPreviewPageNumbers = computed<number[]>(() => {
+    const count = this.puspresnasDocPreview()?.pageCount || 0;
+    return Array.from({ length: count }, (_, idx) => idx);
+  });
+  readonly puspresnasActivePageImage = computed<string>(() => {
+    const preview = this.puspresnasDocPreview();
+    if (!preview || !preview.pages.length) return '';
+    const idx = clampPreviewPageIndex(this.puspresnasPreviewPageIndex(), preview.pages.length);
+    return preview.pages[idx] || preview.pages[0] || '';
+  });
+  readonly puspresnasPageWrapperClass = computed<string>(() =>
+    getPreviewPageWrapperClass(this.puspresnasPreviewZoom(), this.puspresnasPreviewViewMode())
+  );
+  readonly puspresnasImageClass = computed<string>(() =>
+    getPreviewImageClass(this.puspresnasPreviewZoom(), this.puspresnasPreviewViewMode())
+  );
+  readonly puspresnasDocsError = signal<string>('');
+  readonly puspresnasNisnError = signal<string>('');
+  readonly isSavingPuspresnasNisn = signal<boolean>(false);
+  readonly puspresnasScreenshotShielded = signal<boolean>(false);
+  readonly puspresnasScreenshotReason = signal<string>('');
+  readonly downloadingAdminPuspresnasKey = signal<string | null>(null);
+  readonly finalClosingNisnControl = new FormControl('', [Validators.required]);
+  readonly finalClosingNisnError = signal<string>('');
+  readonly isSavingFinalClosingNisn = signal<boolean>(false);
+  readonly certPendingAwardMessage = PENDING_AWARD_CERT_LOCK_MESSAGE;
+  readonly puspresnasClosingForm = this.fb.group({
+    namaAnak: ['', Validators.required],
+    nisn: ['', Validators.required],
+    namaSekolah: ['', Validators.required],
+    kategoriKelas: ['', Validators.required],
+    mataPelajaran: [''],
+    tokenAkses: [''],
+    noWa: ['', Validators.required],
+    paketDokumen: [PUSPRESNAS_DOCS_CLOSING_META.packages[0], Validators.required],
+    catatan: [''],
+  });
+
+  // Panduan Pengguna Visual (User Guide Lengkap + Preview Tangkapan Layar)
+  readonly userGuideMeta = USER_GUIDE_META;
+  readonly userGuideSections = USER_GUIDE_SECTIONS;
+
+  // Knowledge Base WA CS AI (PDF) State (Admin Tab 6)
+  readonly knowledgeBaseDocs = signal<KnowledgeBaseDocMeta[]>([]);
+  readonly knowledgeBaseSyncedConfig = signal<{
+    rekeningPembayaran: string;
+    waAdminFinal: string;
+    durasiUjianMenit: string;
+    batasKuotaUjian: string;
+  } | null>(null);
+  readonly isLoadingKnowledgeMeta = signal<boolean>(false);
+  readonly knowledgeMetaError = signal<string>('');
+  readonly downloadingKnowledgeDocId = signal<KnowledgeBaseDocId | null>(null);
+  readonly showKnowledgePreviewModal = signal<boolean>(false);
+  readonly activeKnowledgePreviewId = signal<KnowledgeBaseDocId>('pendaftaran-final');
+  readonly isLoadingKnowledgePreview = signal<boolean>(false);
+  readonly knowledgePreviewError = signal<string>('');
+  readonly knowledgePreviewData = signal<{
+    docId: KnowledgeBaseDocId;
+    docCode: string;
+    title: string;
+    fileName: string;
+    pageCount: number;
+    pages: string[];
+  } | null>(null);
+  readonly knowledgePreviewPageIndex = signal<number>(0);
+  readonly knowledgePreviewViewMode = signal<'single' | 'all'>('single');
+  readonly knowledgePreviewPageNumbers = computed<number[]>(() => {
+    const count = this.knowledgePreviewData()?.pageCount || 0;
+    return Array.from({ length: count }, (_, idx) => idx);
+  });
+  readonly knowledgePreviewActivePageImage = computed<string>(() => {
+    const data = this.knowledgePreviewData();
+    if (!data || !data.pages.length) return '';
+    const idx = clampPreviewPageIndex(this.knowledgePreviewPageIndex(), data.pages.length);
+    return data.pages[idx] || data.pages[0] || '';
+  });
+  private knowledgePreviewRequestSeq = 0;
+  readonly showUserGuideModal = signal<boolean>(false);
+  readonly activeUserGuideIndex = signal<number>(0);
+  readonly zoomedGuideScreenshot = signal<{ src: string; caption: string } | null>(null);
+  readonly activeUserGuideSection = computed<UserGuideSection>(
+    () => this.userGuideSections[this.activeUserGuideIndex()] || this.userGuideSections[0]
+  );
 
   // Poin 4: Generator Stimulus Gambar Multi-Provider AI
   readonly showAiImageModal = signal<boolean>(false);
@@ -146,8 +353,11 @@ export class App implements OnInit, OnDestroy {
   readonly adminStudents = signal<Student[]>([]);
   readonly adminQuestions = signal<Question[]>([]);
   readonly selectedResultIds = signal<string[]>([]);
+  readonly selectedStudentIds = signal<string[]>([]);
   readonly selectedStudentRows = signal<number[]>([]);
   readonly selectedStudentTokens = signal<string[]>([]);
+  readonly isUpdatingFinalTickets = signal<boolean>(false);
+  readonly isCheckingFinalStatus = signal<boolean>(false);
   readonly selectedQuestionIds = signal<string[]>([]);
   readonly deleteConfirmModal = signal<{
     title: string;
@@ -167,11 +377,18 @@ export class App implements OnInit, OnDestroy {
   readonly selectedWaTemplateId = signal<string>('1');
   readonly selectedCertStage = signal<string>('Babak Penyisihan');
 
-  // Sub-Tab 2: Filter Tanggal Pendaftaran, Kategori, Mapel
+  // Sub-Tab 2: Filter Tanggal Pendaftaran, Kategori, Mapel & Babak yang Sudah Dikerjakan
   readonly studentFilterStartDate = signal<string>('');
   readonly studentFilterEndDate = signal<string>('');
   readonly studentFilterKategori = signal<string>('ALL');
   readonly studentFilterMapel = signal<string>('ALL');
+  readonly studentFilterExamStage = signal<ContactExamStageFilter>('ALL');
+
+  // Sub-Tab 2: Export All Contact Number (.TXT) Modal State
+  readonly showContactExportModal = signal<boolean>(false);
+  readonly contactExportStage = signal<ContactExamStageFilter>('ALL');
+  readonly contactExportIncludeFictitious = signal<boolean>(true);
+  readonly contactExportRespectActiveFilters = signal<boolean>(false);
 
   // Sub-Tab 2: Modal Detail Siswa & Edit Siswa
   readonly showStudentDetailModal = signal<boolean>(false);
@@ -192,10 +409,12 @@ export class App implements OnInit, OnDestroy {
   // AI Generator: Multi-Topic State
   readonly selectedTopics = signal<string[]>([]);
 
-  // Timers & Polling
+  // Timers, Polling & Sync Race Guards
   private examIntervalId: any = null;
   private scheduleCountdownIntervalId: any = null;
   private adminAutoSyncIntervalId: any = null;
+  private adminSyncEpoch = 0;
+  private pendingAdminMutations = 0;
 
   // Forms
   readonly studentLoginForm = this.fb.group({
@@ -224,12 +443,21 @@ export class App implements OnInit, OnDestroy {
   readonly editResultForm = this.fb.group({
     rowIndex: [0, Validators.required],
     idHasil: [''],
-    namaPeserta: [''],
+    tokenAkses: [''],
+    namaAnak: ['', Validators.required],
+    namaSekolah: ['', Validators.required],
+    kota: [''],
+    kategoriKelas: ['KATEGORI B (SD/MI)', Validators.required],
+    jenisUjian: ['Babak Penyisihan', Validators.required],
+    mataPelajaran: ['Matematika', Validators.required],
     nilaiAkhir: [0, [Validators.required, Validators.min(0), Validators.max(100)]],
-    totalBenar: [0, [Validators.required, Validators.min(0)]],
-    totalSalah: [0, [Validators.required, Validators.min(0)]],
+    totalBenar: [0, [Validators.required, Validators.min(0), Validators.max(20)]],
+    totalSalah: [0, [Validators.required, Validators.min(0), Validators.max(20)]],
     waktuMenit: [0, [Validators.required, Validators.min(0)]],
-    waktuDetik: [0, [Validators.required, Validators.min(0), Validators.max(59)]]
+    waktuDetik: [0, [Validators.required, Validators.min(0), Validators.max(59)]],
+    pelanggaranTab: [0, [Validators.required, Validators.min(0)]],
+    predikatJuaraAdmin: [''],
+    statusTiketFinal: ['TERKUNCI', Validators.required],
   });
 
   readonly manualQuestionForm = this.fb.group({
@@ -289,11 +517,27 @@ export class App implements OnInit, OnDestroy {
   readonly showSnapshotImportBox = signal<boolean>(false);
   readonly externalSyncPasteControl = this.fb.control('');
   readonly externalSyncBaseUrlControl = this.fb.control('');
-  readonly externalExportFullUrl = computed(() => {
+  readonly canonicalCbtDomain = 'https://ujiancbt.ai.studio';
+  readonly externalExportFullUrl = computed(() => `${this.canonicalCbtDomain}/api/external-app/export`);
+
+  readonly puspresnasAppUrl = signal<string>('https://puspresnas-lovat.vercel.app/');
+  readonly isSyncingPuspresnas = signal<boolean>(false);
+  readonly showPuspresnasConnectModal = signal<boolean>(false);
+  readonly puspresnasQuickUrlControl = this.fb.control('https://puspresnas-lovat.vercel.app/');
+  readonly puspresnasExportFullUrl = computed(() => {
     if (typeof window !== 'undefined' && window.location?.origin) {
-      return `${window.location.origin}/api/external-app/export`;
+      return `${window.location.origin}/api/puspresnas/export`;
     }
-    return '/api/external-app/export';
+    return '/api/puspresnas/export';
+  });
+
+  readonly puspresnasSyncForm = this.fb.group({
+    enabled: [true],
+    autoSync: [true],
+    allowFullReadAccess: [true],
+    appUrl: ['https://puspresnas-lovat.vercel.app/'],
+    webhookUrl: ['https://puspresnas-lovat.vercel.app/api/external-app/webhook'],
+    exportUrl: ['https://puspresnas-lovat.vercel.app/api/external-app/export']
   });
 
   readonly externalSyncForm = this.fb.group({
@@ -309,6 +553,7 @@ export class App implements OnInit, OnDestroy {
     tokenAkses: [''],
     rowIndex: [0],
     namaAnak: ['', Validators.required],
+    nisn: [''],
     namaWali: ['', Validators.required],
     namaSekolah: ['', Validators.required],
     alamat: ['', Validators.required],
@@ -374,14 +619,20 @@ export class App implements OnInit, OnDestroy {
         return true;
       })
       .map(r => {
-        // Normalisasi Otomatis Data Lama (Koreksi Basis Denominator: 20 Soal, Bukan 50)
+        // Normalisasi hanya untuk data korup lama (> 20 soal tampil), pertahankan nilaiAkhir manual valid
         const rekap = hitungRekapUjian(r.totalBenar);
-        const shouldNormalize = Number(r.totalSalah) > 20 || (Number(r.totalBenar) + Number(r.totalSalah) !== 20);
+        const totalBenar = Number(r.totalBenar);
+        const totalSalah = Number(r.totalSalah);
+        const rawNilai = Number(r.nilaiAkhir);
+        const isLegacyCorrupted =
+          totalSalah > 20 ||
+          totalBenar + totalSalah > 20 ||
+          !Number.isFinite(rawNilai);
         return {
           ...r,
-          totalBenar: rekap.benar,
-          totalSalah: shouldNormalize ? rekap.salah : Number(r.totalSalah),
-          nilaiAkhir: shouldNormalize ? Math.round(rekap.skor) : Number(r.nilaiAkhir)
+          totalBenar: isLegacyCorrupted ? rekap.benar : totalBenar,
+          totalSalah: isLegacyCorrupted ? rekap.salah : totalSalah,
+          nilaiAkhir: isLegacyCorrupted ? Math.round(rekap.skor) : rawNilai
         };
       });
   });
@@ -401,14 +652,20 @@ export class App implements OnInit, OnDestroy {
     };
   });
 
+  readonly studentCompletedStagesMap = computed(() =>
+    buildStudentCompletedStagesMap(this.adminStudents(), this.adminResults())
+  );
+
   readonly filteredStudentsList = computed(() => {
     const kw = this.pesertaSearchKeyword().toLowerCase().trim();
     const start = this.studentFilterStartDate().trim();
     const end = this.studentFilterEndDate().trim();
     const kat = this.studentFilterKategori();
     const mapel = this.studentFilterMapel();
+    const stageFilter = this.studentFilterExamStage();
+    const stagesMap = this.studentCompletedStagesMap();
 
-    return this.adminStudents().filter(s => {
+    return this.adminStudents().filter((s, idx) => {
       // 1. Filter Kategori
       if (kat !== 'ALL' && s.kategoriKelas !== kat) return false;
 
@@ -425,7 +682,12 @@ export class App implements OnInit, OnDestroy {
         if (end && regDate > end) return false;
       }
 
-      // 4. Keyword Search (Nama, Wali, Sekolah, Alamat, Kota, Token, No. WA)
+      // 4. Filter Babak Ujian yang Sudah Dikerjakan
+      if (stageFilter !== 'ALL' && !doesStudentMatchExamStageFilter(s, idx, stageFilter, stagesMap)) {
+        return false;
+      }
+
+      // 5. Keyword Search (Nama, Wali, Sekolah, Alamat, Kota, Token, No. WA)
       if (kw) {
         const text = `${s.namaAnak} ${s.namaWali} ${s.namaSekolah} ${s.alamat} ${s.kota} ${s.noWa} ${s.tokenAkses}`.toLowerCase();
         if (!text.includes(kw)) return false;
@@ -433,6 +695,21 @@ export class App implements OnInit, OnDestroy {
 
       return true;
     });
+  });
+
+  readonly contactExportPreview = computed(() => {
+    const baseStudents = this.contactExportRespectActiveFilters()
+      ? this.filteredStudentsList()
+      : this.adminStudents();
+    return buildContactNumbersTxtExport(
+      baseStudents,
+      this.adminResults(),
+      this.contactExportStage(),
+      {
+        includeFictitious: this.contactExportIncludeFictitious(),
+        deduplicate: true,
+      }
+    );
   });
 
   readonly filteredAdminQuestions = computed(() => {
@@ -512,15 +789,8 @@ export class App implements OnInit, OnDestroy {
     this.previewCertStage.set(stage);
     this.activeCertStudent.set(student);
     this.activeCertStage.set(stage);
-    const s = student as Record<string, any>;
-    // Sistem dilarang menentukan juara otomatis: hanya terisi jika admin telah menetapkan
-    if (s['predikatJuaraAdmin']) {
-      this.adminSelectedFinalAward.set(s['predikatJuaraAdmin']);
-    } else if (s['predikatJuara']) {
-      this.adminSelectedFinalAward.set(s['predikatJuara']);
-    } else {
-      this.adminSelectedFinalAward.set('');
-    }
+    const official = resolveFinalCertificateAwardLabel(student, this.activeScreen());
+    this.adminSelectedFinalAward.set(official);
     this.generateCertificateQr(student);
     this.showCertPreviewModal.set(true);
   }
@@ -572,10 +842,21 @@ export class App implements OnInit, OnDestroy {
   }
 
   isFinalAwardDetermined(stu: Student | null | undefined): boolean {
-    if (!stu) return !!(this.adminSelectedFinalAward() && ['JUARA 1', 'JUARA 2', 'JUARA 3'].includes(this.adminSelectedFinalAward()));
-    const s = stu as Record<string, any>;
-    const j = s['predikatJuaraAdmin'] || s['predikatJuara'] || this.adminSelectedFinalAward();
-    return !!(j && ['JUARA 1', 'JUARA 2', 'JUARA 3'].includes(String(j).toUpperCase()));
+    return Boolean(
+      resolveFinalCertificateAwardLabel(
+        stu,
+        this.activeScreen(),
+        this.adminSelectedFinalAward()
+      )
+    );
+  }
+
+  getCertDownloadGuard(stu: Student | null | undefined) {
+    return getStudentCertificateDownloadGuard(stu, this.activeScreen());
+  }
+
+  isCertPendingAdminAward(stu: Student | null | undefined): boolean {
+    return this.getCertDownloadGuard(stu).reason === 'pending_award';
   }
 
   isStudentLolosPenyisihan(stu: Student | null | undefined): boolean {
@@ -622,47 +903,81 @@ export class App implements OnInit, OnDestroy {
       }
     }
 
-    // Babak Final: SISTEM DILARANG MENENTUKAN JUARA!
-    // Juara wajib ditentukan oleh Admin sebelum cetak sertifikat (Pilihan: JUARA 1, JUARA 2, JUARA 3)
-    const stuRecord = (stu || {}) as Record<string, any>;
-    const officialJuara = stuRecord['predikatJuaraAdmin'] || stuRecord['predikatJuara'] || this.adminSelectedFinalAward();
-    if (officialJuara && ['JUARA 1', 'JUARA 2', 'JUARA 3'].includes(String(officialJuara).toUpperCase())) {
-      return String(officialJuara).toUpperCase();
-    }
-    return 'BELUM DITETAPKAN OLEH ADMIN (PILIH JUARA 1, 2, ATAU 3)';
+    // Babak Final: Juara hanya tampil jika sudah ditetapkan Admin; jika belum, kosongkan.
+    return resolveFinalCertificateAwardLabel(
+      stu,
+      this.activeScreen(),
+      this.adminSelectedFinalAward()
+    );
   }
 
   setFinalAward(award: string, targetStudent?: Student | null) {
-    this.adminSelectedFinalAward.set(award);
+    if (!canUserEditCertificateAward(this.activeScreen())) {
+      this.showToast('Peserta tidak diizinkan mengubah atau menetapkan juara pada sertifikat.', true);
+      return;
+    }
+    const cleanAward = normalizeOfficialFinalAward(award);
+    if (!cleanAward) {
+      this.adminSelectedFinalAward.set('');
+      return;
+    }
+    this.adminSelectedFinalAward.set(cleanAward);
     const stu = targetStudent || this.previewCertStudent() || this.activeCertStudent();
     if (stu) {
       const rec = stu as Record<string, any>;
-      rec['predikatJuaraAdmin'] = award;
-      rec['predikatJuara'] = award;
+      rec['predikatJuaraAdmin'] = cleanAward;
+      rec['predikatJuara'] = cleanAward;
       // Sinkronkan ke daftar adminStudents
       const foundInStudents = this.adminStudents().find(x => x.tokenAkses === stu.tokenAkses || (x.rowIndex && x.rowIndex === stu.rowIndex));
       if (foundInStudents) {
-        (foundInStudents as Record<string, any>)['predikatJuaraAdmin'] = award;
-        (foundInStudents as Record<string, any>)['predikatJuara'] = award;
+        (foundInStudents as Record<string, any>)['predikatJuaraAdmin'] = cleanAward;
+        (foundInStudents as Record<string, any>)['predikatJuara'] = cleanAward;
       }
       // Sinkronkan ke daftar adminResults
       const foundInResults = this.adminResults().find(r => r.tokenAkses === stu.tokenAkses);
       if (foundInResults) {
-        (foundInResults as Record<string, any>)['predikatJuaraAdmin'] = award;
-        (foundInResults as Record<string, any>)['predikatJuara'] = award;
+        (foundInResults as Record<string, any>)['predikatJuaraAdmin'] = cleanAward;
+        (foundInResults as Record<string, any>)['predikatJuara'] = cleanAward;
       }
     }
     const prev = this.previewCertStudent();
     if (prev) {
-      (prev as Record<string, any>)['predikatJuaraAdmin'] = award;
-      (prev as Record<string, any>)['predikatJuara'] = award;
+      (prev as Record<string, any>)['predikatJuaraAdmin'] = cleanAward;
+      (prev as Record<string, any>)['predikatJuara'] = cleanAward;
     }
     const act = this.activeCertStudent();
     if (act) {
-      (act as Record<string, any>)['predikatJuaraAdmin'] = award;
-      (act as Record<string, any>)['predikatJuara'] = award;
+      (act as Record<string, any>)['predikatJuaraAdmin'] = cleanAward;
+      (act as Record<string, any>)['predikatJuara'] = cleanAward;
     }
-    this.showToast(`Penetapan Juara Babak Final: ${award} berhasil disimpan oleh Admin.`, false);
+
+    if (stu && (stu.idSiswa || stu.tokenAkses || stu.rowIndex)) {
+      this.beginAdminMutation();
+      this.cbtService
+        .setStudentFinalAward({
+          idSiswa: stu.idSiswa,
+          tokenAkses: stu.tokenAkses,
+          rowIndex: stu.rowIndex,
+          award: cleanAward
+        })
+        .subscribe({
+          next: res => {
+            if (res.status === 'success') {
+              this.showToast(res.message || `Penetapan Juara ${cleanAward} tersimpan & tersinkron ke Pusat Prestasi Nasional.`, false);
+              this.loadExternalSyncStatus();
+            } else {
+              this.showToast(`Penetapan Juara Babak Final: ${cleanAward} diterapkan.`, false);
+            }
+            this.endAdminMutation(false);
+          },
+          error: () => {
+            this.showToast(`Penetapan Juara Babak Final: ${cleanAward} diterapkan.`, false);
+            this.endAdminMutation(false);
+          }
+        });
+    } else {
+      this.showToast(`Penetapan Juara Babak Final: ${cleanAward} berhasil disimpan oleh Admin.`, false);
+    }
   }
 
   getStudentScore(stu: Student | null | undefined): number {
@@ -682,10 +997,20 @@ export class App implements OnInit, OnDestroy {
     return 'Grade C - Cukup';
   }
 
-  async generateCertificateQr(_stu?: Student | null): Promise<void> {
+  async generateCertificateQr(stu?: Student | null): Promise<void> {
     try {
-      const payload = 'https://pusatprestasinasional.vercel.app/';
-      const url = await QRCode.toDataURL(payload, {
+      const configuredUrl = this.puspresnasAppUrl().trim();
+      const fallbackVerifyUrl =
+        typeof window !== 'undefined' && window.location?.origin
+          ? `${window.location.origin}/api/puspresnas/verify${stu?.tokenAkses ? '?token=' + encodeURIComponent(stu.tokenAkses) : ''}`
+          : 'https://puspresnas-lovat.vercel.app/';
+      const payload = configuredUrl || fallbackVerifyUrl;
+      const qrMod: any = await import('qrcode');
+      const toDataURL = qrMod?.toDataURL || qrMod?.default?.toDataURL;
+      if (typeof toDataURL !== 'function') {
+        throw new Error('Fungsi QRCode.toDataURL tidak ditemukan pada modul qrcode.');
+      }
+      const url: string = await toDataURL(payload, {
         width: 240,
         margin: 1,
         color: {
@@ -693,43 +1018,60 @@ export class App implements OnInit, OnDestroy {
           light: '#ffffff'
         }
       });
-      this.certQrCodeDataUrl.set(url);
+      if (url) {
+        this.certQrCodeDataUrl.set(url);
+      }
     } catch (err) {
-      console.debug('Failed to generate cert QR code', err);
+      console.error('Failed to generate cert QR code', err);
     }
   }
 
   ngOnInit() {
     this.addAnakBlock();
     this.initSchoolSiswaBlock();
-    this.fetchPublicConfig();
-    this.setupBrowserSecurityListeners();
-    this.generateCertificateQr(null);
 
-    // Inisialisasi daftar suara Text-To-Speech (TTS)
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.getVoices();
-      window.speechSynthesis.onvoiceschanged = () => {
+    if (typeof window !== 'undefined') {
+      this.fetchPublicConfig();
+      this.setupBrowserSecurityListeners();
+      void this.generateCertificateQr(null);
+
+      // Inisialisasi daftar suara Text-To-Speech (TTS)
+      if ('speechSynthesis' in window) {
         window.speechSynthesis.getVoices();
-      };
-    }
-
-    // Catatan: ViewContent otomatis dipicu oleh MetaPixelService.init() setelah konfigurasi publik dimuat.
-
-    // Poin 15: Background auto-sync polling setiap 10 detik tanpa reload penuh
-    this.adminAutoSyncIntervalId = setInterval(() => {
-      if (
-        this.activeScreen() === 'ADMIN' &&
-        !this.showEditResultModal() &&
-        !this.showEditStudentModal() &&
-        !this.showEditQuestionModal() &&
-        !this.showAiGeneratorModal() &&
-        !this.showAiImageModal() &&
-        !this.showBackupModal()
-      ) {
-        this.silentAdminSync();
+        window.speechSynthesis.onvoiceschanged = () => {
+          window.speechSynthesis.getVoices();
+        };
       }
-    }, 10000);
+
+      // Poin 15: Background auto-sync polling setiap 10 detik tanpa reload penuh
+      this.adminAutoSyncIntervalId = setInterval(() => {
+        if (
+          this.activeScreen() === 'ADMIN' &&
+          !this.showEditResultModal() &&
+          !this.showEditStudentModal() &&
+          !this.showEditQuestionModal() &&
+          !this.showAiGeneratorModal() &&
+          !this.showAiImageModal() &&
+          !this.showBackupModal() &&
+          !this.deleteConfirmModal()
+        ) {
+          this.silentAdminSync();
+        }
+      }, 10000);
+
+      // Sinkronkan ulang secara otomatis saat Admin kembali fokus ke tab browser
+      window.addEventListener('focus', () => {
+        if (
+          this.activeScreen() === 'ADMIN' &&
+          !this.showEditResultModal() &&
+          !this.showEditStudentModal() &&
+          !this.showEditQuestionModal() &&
+          !this.deleteConfirmModal()
+        ) {
+          this.silentAdminSync();
+        }
+      });
+    }
   }
 
   ngOnDestroy() {
@@ -745,6 +1087,14 @@ export class App implements OnInit, OnDestroy {
   fetchPublicConfig() {
     this.cbtService.getPublicConfig().subscribe({
       next: res => {
+        if (res && typeof res.puspresnasAppUrl === 'string') {
+          const puspUrl = res.puspresnasAppUrl.trim();
+          this.puspresnasAppUrl.set(puspUrl);
+          if (!this.puspresnasQuickUrlControl.value) {
+            this.puspresnasQuickUrlControl.setValue(puspUrl);
+          }
+          this.generateCertificateQr(this.previewCertStudent());
+        }
         if (res && res.config) {
           this.systemConfig.set({
             ...this.systemConfig(),
@@ -1023,6 +1373,13 @@ export class App implements OnInit, OnDestroy {
       next: res => {
         if (res.status === 'success') {
           this.currentStudent.set(res.student);
+          this.currentClosingBonuses.set(
+            Array.isArray(res.closingBonuses)
+              ? res.closingBonuses
+              : Array.isArray(res.student?.closingBonuses)
+                ? res.student.closingBonuses
+                : []
+          );
 
           // 5. Meta Pixel: Jika peserta sudah dapat akses babak final, catat Purchase tepat 1x (nominal IDR 99.000)
           const activeStage = res.student?.jenisUjian || req.jenisUjian;
@@ -1056,7 +1413,12 @@ export class App implements OnInit, OnDestroy {
         } else if (res.status === 'schedule_ended') {
           this.openScheduleCountdown(res.jenisUjian, res.message, null);
         } else if (res.status === 'final_locked') {
-          this.openFinalLocked(res.studentName || req.nama, res.studentToken || '');
+          this.openFinalLocked(
+            res.studentName || req.nama,
+            res.studentToken || '',
+            undefined,
+            res.mataPelajaran || req.mataPelajaran
+          );
         } else {
           this.portalAlert.set({ text: res.message, isError: true });
         }
@@ -1413,6 +1775,9 @@ export class App implements OnInit, OnDestroy {
         next: res => {
           if (res.status === 'success') {
             this.lastReceipt.set(res.receipt);
+            if (Array.isArray(res.receipt?.closingBonuses)) {
+              this.currentClosingBonuses.set(res.receipt.closingBonuses);
+            }
             this.showResultModal.set(true);
           }
         },
@@ -1435,12 +1800,39 @@ export class App implements OnInit, OnDestroy {
   // -------------------------------------------------------------
   // Anti-Cheat & Security Listeners
   // -------------------------------------------------------------
+  isParticipantPuspresnasProtected(): boolean {
+    return this.showPuspresnasDocsModal() && this.activeScreen() !== 'ADMIN';
+  }
+
+  triggerPuspresnasAntiScreenshotShield(reason: string) {
+    if (!this.isParticipantPuspresnasProtected()) return;
+    this.puspresnasScreenshotShielded.set(true);
+    this.puspresnasScreenshotReason.set(reason);
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        void navigator.clipboard.writeText('').catch(() => undefined);
+      }
+    } catch {
+      // Ignore clipboard permission denial
+    }
+  }
+
+  resumePuspresnasProtectedPreview() {
+    this.puspresnasScreenshotShielded.set(false);
+    this.puspresnasScreenshotReason.set('');
+  }
+
   setupBrowserSecurityListeners() {
     if (typeof window === 'undefined') return;
 
     window.addEventListener('blur', () => {
       if (this.examActive() && this.systemConfig().ANTI_CHEAT_ENABLED === 'TRUE') {
         this.isWindowBlurred.set(true);
+      }
+      if (this.isParticipantPuspresnasProtected()) {
+        this.triggerPuspresnasAntiScreenshotShield(
+          'Tampilan preview disembunyikan otomatis karena jendela berpindah fokus atau terdeteksi alat tangkapan layar.'
+        );
       }
     });
 
@@ -1452,15 +1844,32 @@ export class App implements OnInit, OnDestroy {
       if (document.hidden && this.examActive() && this.systemConfig().ANTI_CHEAT_ENABLED === 'TRUE') {
         this.recordTabViolation();
       }
+      if (document.hidden && this.isParticipantPuspresnasProtected()) {
+        this.triggerPuspresnasAntiScreenshotShield(
+          'Tampilan preview dikunci otomatis saat berpindah tab atau mengambil tangkapan layar.'
+        );
+      }
     });
 
     document.addEventListener('contextmenu', e => {
-      if (this.examActive() && this.systemConfig().ANTI_CHEAT_ENABLED === 'TRUE') {
+      if (
+        (this.examActive() && this.systemConfig().ANTI_CHEAT_ENABLED === 'TRUE') ||
+        this.isParticipantPuspresnasProtected()
+      ) {
         e.preventDefault();
       }
     });
 
-    window.addEventListener('keydown', e => {
+    const handleProtectedKeyEvent = (e: KeyboardEvent) => {
+      if (this.isParticipantPuspresnasProtected() && isScreenshotShortcutEvent(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.triggerPuspresnasAntiScreenshotShield(
+          'Pintasan tangkapan layar / cetak / simpan dokumen diblokir pada mode Preview Layar Peserta.'
+        );
+        return;
+      }
+
       if (!this.examActive() || this.systemConfig().ANTI_CHEAT_ENABLED !== 'TRUE') return;
       const k = e.key;
       const isF12 = k === 'F12' || e.keyCode === 123;
@@ -1468,6 +1877,25 @@ export class App implements OnInit, OnDestroy {
       if (isF12 || isDev) {
         e.preventDefault();
         this.recordTabViolation();
+      }
+    };
+
+    window.addEventListener('keydown', handleProtectedKeyEvent, true);
+    window.addEventListener('keyup', e => {
+      if (this.isParticipantPuspresnasProtected() && isScreenshotShortcutEvent(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.triggerPuspresnasAntiScreenshotShield(
+          'Tangkapan layar (PrintScreen) diblokir untuk melindungi keaslian Dokumen Resmi Puspresnas.'
+        );
+      }
+    }, true);
+
+    window.addEventListener('beforeprint', () => {
+      if (this.isParticipantPuspresnasProtected()) {
+        this.triggerPuspresnasAntiScreenshotShield(
+          'Pencetakan atau simpan PDF langsung dinonaktifkan pada mode Preview Layar Peserta.'
+        );
       }
     });
   }
@@ -1512,13 +1940,148 @@ export class App implements OnInit, OnDestroy {
     this.showScheduleModal.set(false);
   }
 
-  openFinalLocked(studentName: string, token: string) {
-    this.finalLockedData.set({ studentName, token });
+  openFinalLocked(studentName: string, token: string, existingNisn?: string, mataPelajaran?: string) {
+    this.finalLockedData.set({ studentName, token, mataPelajaran });
+    const fallbackNisn = existingNisn || this.currentStudent()?.nisn || this.closingBonusVerifiedStudent()?.nisn || '';
+    this.finalClosingNisnControl.setValue(fallbackNisn);
+    this.finalClosingNisnError.set('');
+    this.isSavingFinalClosingNisn.set(false);
     this.showFinalLockedModal.set(true);
   }
 
   closeFinalLockedModal() {
     this.showFinalLockedModal.set(false);
+    this.finalClosingNisnError.set('');
+  }
+
+  private syncLocalStudentNisn(updatedNisn: string, target?: { idSiswa?: string; tokenAkses?: string; namaAnak?: string; noWa?: string }) {
+    const cleanToken = String(target?.tokenAkses || '').trim().toUpperCase();
+    const cleanId = String(target?.idSiswa || '').trim();
+    const matches = (s: Student | null | undefined): boolean => {
+      if (!s) return false;
+      if (cleanId && s.idSiswa === cleanId) return true;
+      if (cleanToken && String(s.tokenAkses || '').trim().toUpperCase() === cleanToken) return true;
+      return false;
+    };
+
+    const cur = this.currentStudent();
+    if (matches(cur)) {
+      this.currentStudent.set({ ...cur!, nisn: updatedNisn });
+    }
+    const verified = this.closingBonusVerifiedStudent();
+    if (matches(verified)) {
+      this.closingBonusVerifiedStudent.set({ ...verified!, nisn: updatedNisn });
+    }
+    const docStu = this.puspresnasDocsStudent();
+    if (matches(docStu)) {
+      this.puspresnasDocsStudent.set({ ...docStu!, nisn: updatedNisn });
+    }
+    const detailStu = this.selectedStudentDetail();
+    if (matches(detailStu)) {
+      this.selectedStudentDetail.set({ ...detailStu!, nisn: updatedNisn });
+    }
+    this.adminStudents.update(list =>
+      list.map(s => (matches(s) ? { ...s, nisn: updatedNisn } : s))
+    );
+  }
+
+  confirmFinalTransferWithNisn() {
+    const check = normalizeAndValidateNisn(this.finalClosingNisnControl.value);
+    if (!check.valid) {
+      this.finalClosingNisnError.set(check.error || 'NISN / Nomor Induk Siswa wajib diisi sebelum closing.');
+      this.showToast(check.error || 'NISN / Nomor Induk Siswa wajib diisi sebelum closing.', true);
+      return;
+    }
+
+    this.finalClosingNisnError.set('');
+    this.finalClosingNisnControl.setValue(check.normalized);
+
+    const data = this.finalLockedData();
+    const formVal = this.studentLoginForm.value;
+    const bonusFormVal = this.closingBonusCheckForm.value;
+    const targetPayload = {
+      idSiswa: this.currentStudent()?.idSiswa || this.closingBonusVerifiedStudent()?.idSiswa,
+      tokenAkses: (data?.token || this.currentStudent()?.tokenAkses || this.closingBonusVerifiedStudent()?.tokenAkses || '').trim(),
+      namaAnak: (data?.studentName || this.currentStudent()?.namaAnak || bonusFormVal.nama || formVal.nama || '').trim(),
+      noWa: (this.currentStudent()?.noWa || bonusFormVal.noWa || formVal.noWa || '').trim(),
+      nisn: check.normalized,
+    };
+
+    this.isSavingFinalClosingNisn.set(true);
+    this.cbtService.updateStudentNisn(targetPayload).subscribe({
+      next: res => {
+        this.isSavingFinalClosingNisn.set(false);
+        const savedNisn = res.nisn || check.normalized;
+        this.syncLocalStudentNisn(savedNisn, {
+          idSiswa: res.student?.idSiswa || targetPayload.idSiswa,
+          tokenAkses: res.student?.tokenAkses || targetPayload.tokenAkses,
+          namaAnak: res.student?.namaAnak || targetPayload.namaAnak,
+          noWa: res.student?.noWa || targetPayload.noWa,
+        });
+        this.onWaAdminFinalClick();
+        this.showToast(`NISN (${savedNisn}) berhasil tercatat & tersinkron! Mengarahkan ke form konfirmasi transfer...`, false);
+        if (typeof document !== 'undefined') {
+          const a = document.createElement('a');
+          a.href = this.getWaAdminFinalLink();
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.click();
+        }
+      },
+      error: err => {
+        this.isSavingFinalClosingNisn.set(false);
+        const msg = err?.error?.message || err?.message || 'Gagal mencatat NISN sebelum closing.';
+        this.finalClosingNisnError.set(msg);
+        this.showToast(msg, true);
+      },
+    });
+  }
+
+  recheckFinalAccessNow() {
+    const data = this.finalLockedData();
+    const formVal = this.studentLoginForm.value;
+    const token = (data?.token || this.currentStudent()?.tokenAkses || '').trim();
+    const nama = (data?.studentName || formVal.nama || this.currentStudent()?.namaAnak || '').trim();
+    const noWa = (formVal.noWa || this.currentStudent()?.noWa || '').trim();
+
+    if (!token && (!nama || !noWa)) {
+      this.showToast('Silakan masukkan Nama & No. WA di form login untuk cek status tiket.', true);
+      return;
+    }
+
+    this.isCheckingFinalStatus.set(true);
+    this.cbtService.checkStudentFinalStatus({ tokenAkses: token, nama, noWa }).subscribe({
+      next: res => {
+        this.isCheckingFinalStatus.set(false);
+        if (res.status === 'success' && res.isLunas) {
+          this.showToast('Tiket Babak Final Anda sudah AKTIF / LUNAS!', false);
+          this.portalAlert.set({
+            text: `Tiket Babak Final untuk ${res.namaAnak} sudah AKTIF / LUNAS! Memulai akses sekarang...`,
+            isError: false
+          });
+          if (this.currentStudent() && res.student) {
+            this.currentStudent.set({
+              ...this.currentStudent()!,
+              statusTiketFinal: 'AKTIF_LUNAS',
+              closingBonuses: Array.isArray(res.closingBonuses) ? res.closingBonuses : [],
+            });
+          }
+          this.currentClosingBonuses.set(Array.isArray(res.closingBonuses) ? res.closingBonuses : []);
+          this.closeFinalLockedModal();
+          if (this.activeScreen() === 'PORTAL' && this.studentLoginForm.valid) {
+            this.handleStudentLogin();
+          }
+        } else if (res.status === 'success') {
+          this.showToast('Status Tiket Babak Final masih TERKUNCI. Hubungi Panitia/Admin setelah transfer.', true);
+        } else {
+          this.showToast(res.message || 'Gagal memeriksa status tiket.', true);
+        }
+      },
+      error: err => {
+        this.isCheckingFinalStatus.set(false);
+        this.showToast('Gagal memeriksa status tiket: ' + err.message, true);
+      }
+    });
   }
 
   copyRekeningBCA() {
@@ -1537,10 +2100,10 @@ export class App implements OnInit, OnDestroy {
     });
 
     this.portalAlert.set({
-      text: 'Nomor Rekening BCA 555-512-4926 (A/N ATMA) berhasil disalin! Nominal: IDR 99.000',
+      text: 'Nomor Rekening BCA 555-512-4926 (A/N ATMA) berhasil disalin! Nominal: IDR 99.000 / siswa / mapel',
       isError: false
     });
-    this.showToast('Nomor Rekening BCA 555-512-4926 (A/N ATMA) berhasil disalin! Nominal: IDR 99.000', false);
+    this.showToast('Nomor Rekening BCA 555-512-4926 (A/N ATMA) berhasil disalin! Nominal: IDR 99.000 / siswa / mapel', false);
   }
 
   onWaAdminFinalClick() {
@@ -1572,6 +2135,9 @@ export class App implements OnInit, OnDestroy {
     this.cbtService.verifyAdminLogin({ username: username || '', password: password || '' }).subscribe({
       next: res => {
         if (res.status === 'success') {
+          if (res.adminToken) {
+            this.cbtService.setAdminSessionToken(res.adminToken);
+          }
           this.activeScreen.set('ADMIN');
           this.activeAdminTab.set('REKAP');
           this.loadAdminData();
@@ -1586,15 +2152,69 @@ export class App implements OnInit, OnDestroy {
     });
   }
 
+  private beginAdminMutation(): number {
+    this.adminSyncEpoch += 1;
+    this.pendingAdminMutations += 1;
+    return this.adminSyncEpoch;
+  }
+
+  private endAdminMutation(reloadAfter = true) {
+    this.pendingAdminMutations = Math.max(0, this.pendingAdminMutations - 1);
+    if (reloadAfter && this.pendingAdminMutations === 0) {
+      this.loadAdminData();
+    }
+  }
+
+  private reconcileAdminSelectionsAndModals(students: Student[]) {
+    const validIds = new Set(students.map(s => s.idSiswa).filter(Boolean));
+    const validTokens = new Set(students.map(s => String(s.tokenAkses || '').toUpperCase()).filter(Boolean));
+    const validRows = new Set(students.map(s => Number(s.rowIndex || 0)).filter(r => r > 0));
+    this.selectedStudentIds.update(ids => ids.filter(id => validIds.has(id)));
+    this.selectedStudentTokens.update(toks => toks.filter(t => validTokens.has(String(t || '').toUpperCase())));
+    this.selectedStudentRows.update(rows => rows.filter(r => validRows.has(Number(r))));
+
+    const findUpdated = (target: Student | null) =>
+      target
+        ? students.find(
+            s =>
+              (target.idSiswa && s.idSiswa === target.idSiswa) ||
+              (target.tokenAkses &&
+                target.tokenAkses !== '-' &&
+                s.tokenAkses.toUpperCase() === target.tokenAkses.toUpperCase())
+          ) || null
+        : null;
+
+    if (this.selectedStudentDetail()) {
+      const refreshedDetail = findUpdated(this.selectedStudentDetail());
+      if (refreshedDetail) {
+        this.selectedStudentDetail.set(refreshedDetail);
+      } else {
+        this.selectedStudentDetail.set(null);
+        this.showStudentDetailModal.set(false);
+      }
+    }
+
+    const refreshedPrevCert = findUpdated(this.previewCertStudent());
+    if (refreshedPrevCert) this.previewCertStudent.set(refreshedPrevCert);
+
+    const refreshedActCert = findUpdated(this.activeCertStudent());
+    if (refreshedActCert) this.activeCertStudent.set(refreshedActCert);
+  }
+
   loadAdminData() {
+    const epochAtStart = this.adminSyncEpoch;
     this.cbtService.getAdminData().subscribe({
       next: data => {
+        if (epochAtStart !== this.adminSyncEpoch || this.pendingAdminMutations > 0) return;
         if (data.status === 'success') {
+          const students: Student[] = data.students || [];
           this.adminResults.set(data.results || []);
-          this.adminStudents.set(data.students || []);
+          this.adminStudents.set(students);
           this.adminQuestions.set(data.questions || []);
+          this.adminClosingBonuses.set(Array.isArray(data.closingBonuses) ? data.closingBonuses : []);
           this.systemConfig.set(data.config || this.systemConfig());
           this.populateAdminForms(data.config);
+          this.reconcileAdminSelectionsAndModals(students);
         }
       },
       error: err => console.error('Error fetching admin data:', err)
@@ -1613,6 +2233,19 @@ export class App implements OnInit, OnDestroy {
             webhookUrl: res.sync.webhookUrl,
             exportUrl: res.sync.exportUrl
           });
+          if (res.sync.puspresnas) {
+            const puspAppUrl = String(res.sync.puspresnas.appUrl || '').trim();
+            this.puspresnasAppUrl.set(puspAppUrl);
+            this.puspresnasQuickUrlControl.setValue(puspAppUrl);
+            this.puspresnasSyncForm.patchValue({
+              enabled: res.sync.puspresnas.enabled !== false,
+              autoSync: res.sync.puspresnas.autoSync !== false,
+              allowFullReadAccess: res.sync.puspresnas.allowFullReadAccess !== false,
+              appUrl: puspAppUrl,
+              webhookUrl: res.sync.puspresnas.webhookUrl || '',
+              exportUrl: res.sync.puspresnas.exportUrl || ''
+            });
+          }
         }
       },
       error: err => console.error('Error fetching external sync status:', err)
@@ -1621,12 +2254,18 @@ export class App implements OnInit, OnDestroy {
 
   // Poin 15: Background auto-sync tanpa reload penuh atau mengganggu input form yang sedang aktif
   silentAdminSync() {
+    if (this.pendingAdminMutations > 0) return;
+    const epochAtStart = this.adminSyncEpoch;
     this.cbtService.getAdminData().subscribe({
       next: data => {
+        if (this.pendingAdminMutations > 0 || epochAtStart !== this.adminSyncEpoch) return;
         if (data.status === 'success') {
+          const students: Student[] = data.students || [];
           this.adminResults.set(data.results || []);
-          this.adminStudents.set(data.students || []);
+          this.adminStudents.set(students);
           this.adminQuestions.set(data.questions || []);
+          this.adminClosingBonuses.set(Array.isArray(data.closingBonuses) ? data.closingBonuses : []);
+          this.reconcileAdminSelectionsAndModals(students);
         }
       },
       error: (err: unknown) => {
@@ -1640,13 +2279,16 @@ export class App implements OnInit, OnDestroy {
     this.publicSearchKeyword.set('');
     this.publicFilterJenjang.set('ALL');
     this.publicFilterMapel.set('ALL');
-    if (this.adminResults().length === 0) {
-      this.cbtService.getAdminData().subscribe({
-        next: d => {
-          if (d && d.results) this.adminResults.set(d.results);
+    this.cbtService.getAdminData().subscribe({
+      next: d => {
+        if (d && d.status === 'success') {
+          this.adminResults.set(d.results || []);
+          if (Array.isArray(d.students)) {
+            this.adminStudents.set(d.students);
+          }
         }
-      });
-    }
+      }
+    });
     this.showPublicWinnersModal.set(true);
   }
 
@@ -1654,8 +2296,53 @@ export class App implements OnInit, OnDestroy {
     this.showPublicWinnersModal.set(false);
   }
 
+  // Modal Panduan Pengguna Lengkap (User Guide Visual + Preview Layar)
+  openUserGuideModal(initialIndex = 0) {
+    const safeIdx = Math.max(0, Math.min(initialIndex, this.userGuideSections.length - 1));
+    this.activeUserGuideIndex.set(safeIdx);
+    this.zoomedGuideScreenshot.set(null);
+    this.showUserGuideModal.set(true);
+  }
+
+  closeUserGuideModal() {
+    this.zoomedGuideScreenshot.set(null);
+    this.showUserGuideModal.set(false);
+  }
+
+  selectUserGuideChapter(index: number) {
+    if (index >= 0 && index < this.userGuideSections.length) {
+      this.activeUserGuideIndex.set(index);
+      this.zoomedGuideScreenshot.set(null);
+    }
+  }
+
+  prevUserGuideChapter() {
+    const cur = this.activeUserGuideIndex();
+    if (cur > 0) {
+      this.activeUserGuideIndex.set(cur - 1);
+      this.zoomedGuideScreenshot.set(null);
+    }
+  }
+
+  nextUserGuideChapter() {
+    const cur = this.activeUserGuideIndex();
+    if (cur < this.userGuideSections.length - 1) {
+      this.activeUserGuideIndex.set(cur + 1);
+      this.zoomedGuideScreenshot.set(null);
+    }
+  }
+
+  openGuideScreenshotZoom(src: string, caption: string) {
+    this.zoomedGuideScreenshot.set({ src, caption });
+  }
+
+  closeGuideScreenshotZoom() {
+    this.zoomedGuideScreenshot.set(null);
+  }
+
   // Poin 17: Backup & Restore Data
   openBackupModal() {
+    this.backupStatusBanner.set(null);
     this.showBackupModal.set(true);
   }
 
@@ -1664,45 +2351,142 @@ export class App implements OnInit, OnDestroy {
   }
 
   downloadFullBackupJson() {
+    if (this.isExportingBackup()) return;
+    this.isExportingBackup.set(true);
+    this.backupStatusBanner.set(null);
+
     this.cbtService.exportFullBackup().subscribe({
       next: res => {
-        if (res.status === 'success') {
-          const str = JSON.stringify(res.backup, null, 2);
-          const blob = new Blob([str], { type: 'application/json' });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = `CBT_OSN_Full_Backup_${new Date().toISOString().slice(0, 10)}.json`;
-          a.click();
-          URL.revokeObjectURL(url);
-          this.showToast('Full Backup JSON berhasil diunduh!', false);
-        } else {
-          this.showToast('Gagal export backup: ' + res.message, true);
+        this.isExportingBackup.set(false);
+        if (res?.status !== 'success') {
+          const msg = 'Gagal export backup: ' + (res?.message || 'Respons server tidak valid.');
+          this.backupStatusBanner.set({ type: 'error', message: msg });
+          this.showToast(msg, true);
+          return;
         }
+
+        let backupPayload: Record<string, any> | null = null;
+        if (res.backup && typeof res.backup === 'object' && !Array.isArray(res.backup)) {
+          backupPayload = res.backup;
+        } else if (
+          Array.isArray(res.students) ||
+          Array.isArray(res.questions) ||
+          Array.isArray(res.results) ||
+          (res.config && typeof res.config === 'object')
+        ) {
+          const { status: _omitStatus, backup: _omitBackup, ...topLevelPayload } = res;
+          backupPayload = topLevelPayload;
+        }
+
+        if (!backupPayload) {
+          const msg = 'Gagal export backup: Data cadangan kosong dari server.';
+          this.backupStatusBanner.set({ type: 'error', message: msg });
+          this.showToast(msg, true);
+          return;
+        }
+
+        const str = JSON.stringify(backupPayload, null, 2);
+        if (!str || str === 'undefined' || str.length < 20) {
+          const msg = 'Gagal membuat file JSON backup karena hasil serialisasi tidak valid.';
+          this.backupStatusBanner.set({ type: 'error', message: msg });
+          this.showToast(msg, true);
+          return;
+        }
+
+        const blob = new Blob([str], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `CBT_OSN_Full_Backup_${new Date().toISOString().slice(0, 10)}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2500);
+
+        const stuCount = Array.isArray(backupPayload['students']) ? backupPayload['students'].length : 0;
+        const resCount = Array.isArray(backupPayload['results']) ? backupPayload['results'].length : 0;
+        const qCount = Array.isArray(backupPayload['questions']) ? backupPayload['questions'].length : 0;
+        const kbSize = (blob.size / 1024).toFixed(1);
+        const okMsg = `Full Backup JSON berhasil diunduh (${stuCount} peserta, ${resCount} hasil ujian, ${qCount} soal · ${kbSize} KB).`;
+        this.backupStatusBanner.set({ type: 'success', message: okMsg });
+        this.showToast(okMsg, false);
       },
-      error: err => this.showToast('Error backup: ' + err.message, true)
+      error: err => {
+        this.isExportingBackup.set(false);
+        const msg = 'Error backup: ' + (err?.error?.message || err?.message || 'Koneksi ke server gagal.');
+        this.backupStatusBanner.set({ type: 'error', message: msg });
+        this.showToast(msg, true);
+      }
     });
   }
 
-  downloadFullBackupExcel() {
+  async downloadFullBackupExcel() {
+    const XLSX = await import('xlsx');
     const wb = XLSX.utils.book_new();
 
     // Sheet Peserta
     const stuAoa = [
-      ['ID Siswa', 'Tgl Daftar', 'Nama Anak', 'Nama Wali', 'No WA', 'Sekolah', 'Kota', 'Alamat', 'Kategori', 'Mapel', 'Token', 'Tiket Final'],
+      [
+        'ID Siswa',
+        'Tgl Daftar',
+        'Nama Anak',
+        'NISN',
+        'Nama Wali',
+        'No WA',
+        'Sekolah',
+        'Kota',
+        'Alamat',
+        'Kategori',
+        'Mapel',
+        'Token',
+        'Kuota Per Mapel',
+        'Tiket Final Per Mapel',
+        'Status Tiket Final',
+      ],
       ...this.adminStudents().map(s => [
-        s.idSiswa, s.timestampDaftar, s.namaAnak, s.namaWali, s.noWa, s.namaSekolah, s.kota, s.alamat, s.kategoriKelas, s.pilihanMapel, s.tokenAkses, s.statusTiketFinal
-      ])
+        s.idSiswa,
+        s.timestampDaftar,
+        s.namaAnak,
+        s.nisn || '-',
+        s.namaWali,
+        s.noWa,
+        s.namaSekolah,
+        s.kota,
+        s.alamat,
+        s.kategoriKelas,
+        s.pilihanMapel,
+        s.tokenAkses,
+        this.getStudentQuotaEntries(s)
+          .map(e => `${e.mapel}: ${e.used}/${Number(this.systemConfig().BATAS_KUOTA_UJIAN) || 2}x`)
+          .join(' | '),
+        this.getStudentSubjects(s)
+          .map(m => `${m}: ${this.getStudentFinalTicketStatusForMapel(s, m)}`)
+          .join(' | '),
+        s.statusTiketFinal,
+      ]),
     ];
     const wsStu = XLSX.utils.aoa_to_sheet(stuAoa);
     XLSX.utils.book_append_sheet(wb, wsStu, 'Database_Peserta');
 
     // Sheet Hasil Ujian
     const resAoa = [
-      ['ID Hasil', 'Tgl Ujian', 'Nama Peserta', 'Sekolah', 'Kategori', 'Mapel', 'Babak', 'Nilai', 'Benar', 'Salah', 'Waktu (d)', 'Token'],
+      ['ID Hasil', 'Tgl Ujian', 'Nama Peserta', 'NISN', 'Sekolah', 'Kategori', 'Mapel', 'Babak', 'Nilai', 'Benar', 'Salah', 'Waktu (d)', 'Status Tiket Final', 'Token'],
       ...this.adminResults().map(r => [
-        r.idHasil, r.timestamp, r.namaAnak, r.namaSekolah, r.kategoriKelas, r.mataPelajaran, r.jenisUjian, r.nilaiAkhir, r.totalBenar, r.totalSalah, r.waktuDetik, r.tokenAkses
-      ])
+        r.idHasil,
+        r.timestamp,
+        r.namaAnak,
+        r.nisn || '-',
+        r.namaSekolah,
+        r.kategoriKelas,
+        r.mataPelajaran,
+        r.jenisUjian,
+        r.nilaiAkhir,
+        r.totalBenar,
+        r.totalSalah,
+        r.waktuDetik,
+        r.statusTiketFinal || 'TERKUNCI',
+        r.tokenAkses,
+      ]),
     ];
     const wsRes = XLSX.utils.aoa_to_sheet(resAoa);
     XLSX.utils.book_append_sheet(wb, wsRes, 'Hasil_Ujian');
@@ -1718,48 +2502,95 @@ export class App implements OnInit, OnDestroy {
     XLSX.utils.book_append_sheet(wb, wsQ, 'Bank_Soal');
 
     XLSX.writeFile(wb, `CBT_OSN_Full_Backup_${new Date().toISOString().slice(0, 10)}.xlsx`);
-    this.showToast('Full Backup Excel (.XLSX) berhasil diunduh!', false);
+    const okMsg = 'Full Backup Excel (.XLSX) berhasil diunduh!';
+    this.backupStatusBanner.set({ type: 'success', message: okMsg });
+    this.showToast(okMsg, false);
   }
 
   handleRestoreBackupFile(event: Event) {
     const input = event.target as HTMLInputElement;
     if (!input.files || !input.files[0]) return;
     const file = input.files[0];
+    this.backupStatusBanner.set(null);
+
     const reader = new FileReader();
     reader.onload = e => {
-      try {
-        const text = e.target?.result as string;
-        const parsed = JSON.parse(text);
-        this.deleteConfirmModal.set({
-          title: 'Pulihkan / Restore Database',
-          subtitle: `Konfirmasi pemulihan database dari file "${file.name}"`,
-          badge: 'RESTORE DATABASE',
-          itemDetails: [
-            { label: 'Nama File', value: file.name },
-            { label: 'Ukuran File', value: `${(file.size / 1024).toFixed(1)} KB` },
-            { label: 'Tindakan', value: 'Menimpa seluruh data saat ini dengan file backup' }
-          ],
-          warningNote: 'PERHATIAN: Pemulihan akan menggantikan data peserta, hasil ujian, dan bank soal saat ini dengan isi file.',
-          confirmButtonText: 'Ya, Pulihkan Database Sekarang',
-          onConfirm: () => {
-            this.deleteConfirmModal.set(null);
-            this.cbtService.restoreFullBackup(parsed).subscribe({
-              next: res => {
-                if (res.status === 'success') {
-                  this.showToast('Restore database berhasil dilakukan!', false);
-                  this.showBackupModal.set(false);
-                  this.loadAdminData();
-                } else {
-                  this.showToast('Gagal restore: ' + res.message, true);
-                }
-              },
-              error: err => this.showToast('Error restore: ' + err.message, true)
-            });
-          }
-        });
-      } catch (err: any) {
-        this.showToast('File JSON backup tidak valid: ' + err.message, true);
+      input.value = '';
+      const text = String(e.target?.result ?? '');
+      const validated = parseAndValidateBackupPayload(text);
+
+      if (!validated.ok) {
+        this.backupStatusBanner.set({ type: 'error', message: validated.message });
+        this.showToast(validated.message, true);
+        return;
       }
+
+      const { summary, normalized } = validated;
+      const formattedTimestamp =
+        summary.timestamp && summary.timestamp !== '-'
+          ? formatWaktuDaftar(summary.timestamp)
+          : '-';
+
+      this.deleteConfirmModal.set({
+        title: 'Pulihkan / Restore Database',
+        subtitle: `Konfirmasi pemulihan database dari file "${file.name}"`,
+        badge: 'RESTORE DATABASE',
+        itemDetails: [
+          { label: 'Nama File', value: `${file.name} (${(file.size / 1024).toFixed(1)} KB)` },
+          { label: 'Tanggal & Versi Backup', value: `${formattedTimestamp} · v${summary.version}` },
+          {
+            label: 'Data Peserta',
+            value: summary.hasStudents ? `${summary.totalStudents} peserta terdaftar` : 'Tidak diubah (tidak ada di file)',
+          },
+          {
+            label: 'Data Hasil Ujian',
+            value: summary.hasResults ? `${summary.totalResults} data nilai` : 'Tidak diubah (tidak ada di file)',
+          },
+          {
+            label: 'Bank Soal CBT',
+            value:
+              summary.hasQuestions && summary.totalQuestions > 0
+                ? `${summary.totalQuestions} butir soal`
+                : 'Tetap menggunakan bank soal aktif saat ini',
+          },
+        ],
+        warningNote:
+          'PERHATIAN: Pemulihan akan menggantikan data saat ini dengan isi file backup. Sistem otomatis menyimpan salinan pengaman sebelum menimpa data.',
+        confirmButtonText: 'Ya, Pulihkan Database Sekarang',
+        onConfirm: () => {
+          this.deleteConfirmModal.set(null);
+          this.isRestoringBackup.set(true);
+          this.cbtService.restoreFullBackup(normalized).subscribe({
+            next: res => {
+              this.isRestoringBackup.set(false);
+              if (res?.status === 'success') {
+                const msg = res.message || 'Restore database berhasil dilakukan!';
+                this.backupStatusBanner.set({ type: 'success', message: msg });
+                this.showToast(msg, false);
+                this.loadAdminData();
+              } else {
+                const msg = 'Gagal restore: ' + (res?.message || 'Terjadi kesalahan saat memulihkan data.');
+                this.backupStatusBanner.set({ type: 'error', message: msg });
+                this.showToast(msg, true);
+              }
+            },
+            error: err => {
+              this.isRestoringBackup.set(false);
+              const msg =
+                'Gagal restore: ' +
+                (err?.error?.message || err?.message || 'Koneksi ke server gagal.');
+              this.backupStatusBanner.set({ type: 'error', message: msg });
+              this.showToast(msg, true);
+            }
+          });
+        }
+      });
+    };
+    reader.onerror = () => {
+      input.value = '';
+      const msg = 'Gagal membaca file backup dari perangkat Anda.';
+      this.backupStatusBanner.set({ type: 'error', message: msg });
+      this.showToast(msg, true);
     };
     reader.readAsText(file);
   }
@@ -1845,6 +2676,12 @@ export class App implements OnInit, OnDestroy {
 
   switchAdminSubTab(tab: AdminTab) {
     this.activeAdminTab.set(tab);
+    if (this.activeScreen() === 'ADMIN') {
+      this.silentAdminSync();
+      if (tab === 'KB_WA_CS') {
+        this.loadKnowledgeBaseMeta();
+      }
+    }
   }
 
   setRekapSegment(seg: RekapSegment) {
@@ -1857,6 +2694,7 @@ export class App implements OnInit, OnDestroy {
   }
 
   logoutAdmin() {
+    this.cbtService.clearAdminSessionToken();
     this.activeScreen.set('PORTAL');
     this.switchLoginRole('SISWA');
   }
@@ -1865,27 +2703,60 @@ export class App implements OnInit, OnDestroy {
   // Sub-Tab 1: Edit Result Modal
   // -------------------------------------------------------------
   openEditResult(r: ExamResult) {
-    const s = Number(r.waktuDetik) || 0;
-    this.editResultForm.patchValue({
-      rowIndex: r.rowIndex,
+    const s = Math.max(0, Math.round(Number(r.waktuDetik) || 0));
+    const linkedStudent = this.adminStudents().find(
+      st => String(st.tokenAkses || '').trim().toUpperCase() === String(r.tokenAkses || '').trim().toUpperCase()
+    );
+    const resolvedFinalStatus = this.getResultFinalTicketStatus(r);
+    const resolvedAward = String(
+      linkedStudent?.predikatJuaraAdmin || r.predikatJuaraAdmin || r.predikatJuara || ''
+    ).trim();
+    const cleanKategori = String(r.kategoriKelas || 'KATEGORI B (SD/MI)').trim();
+    const cleanMapel = String(r.mataPelajaran || 'Matematika').trim();
+    const cleanBabak = String(r.jenisUjian || 'Babak Penyisihan').trim();
+
+    this.editResultExtraKategori.set(
+      this.editResultKategoriOptions.includes(cleanKategori) ? '' : cleanKategori
+    );
+    this.editResultExtraMapel.set(
+      this.editResultMapelOptions.includes(cleanMapel) ? '' : cleanMapel
+    );
+    this.editResultError.set('');
+    this.editResultSaving.set(false);
+
+    this.editResultForm.reset({
+      rowIndex: Number(r.rowIndex) || 0,
       idHasil: r.idHasil || '',
-      namaPeserta: `${r.namaAnak} (${r.mataPelajaran})`,
-      nilaiAkhir: r.nilaiAkhir,
-      totalBenar: r.totalBenar,
-      totalSalah: r.totalSalah,
+      tokenAkses: r.tokenAkses || '',
+      namaAnak: r.namaAnak || '',
+      namaSekolah: r.namaSekolah || '',
+      kota: r.kota || '',
+      kategoriKelas: cleanKategori,
+      jenisUjian: cleanBabak,
+      mataPelajaran: cleanMapel,
+      nilaiAkhir: Number(r.nilaiAkhir) || 0,
+      totalBenar: Number(r.totalBenar) || 0,
+      totalSalah: Number(r.totalSalah) || 0,
       waktuMenit: Math.floor(s / 60),
-      waktuDetik: s % 60
+      waktuDetik: s % 60,
+      pelanggaranTab: Math.max(0, Number(r.pelanggaranTab) || 0),
+      predikatJuaraAdmin: resolvedAward,
+      statusTiketFinal: resolvedFinalStatus === 'AKTIF_LUNAS' ? 'AKTIF_LUNAS' : 'TERKUNCI',
     });
     this.showEditResultModal.set(true);
   }
 
   closeEditResultModal() {
+    if (this.editResultSaving()) return;
+    this.editResultError.set('');
     this.showEditResultModal.set(false);
   }
 
   onEditBenarInput(val: string | number) {
     const KUOTA_SOAL = 20;
-    const num = Math.min(Math.max(Number(val) || 0, 0), KUOTA_SOAL);
+    const raw = Number(val);
+    if (!Number.isFinite(raw)) return;
+    const num = Math.min(Math.max(Math.round(raw), 0), KUOTA_SOAL);
     const salah = KUOTA_SOAL - num;
     const skor = Math.round((num / KUOTA_SOAL) * 100);
     this.editResultForm.patchValue({
@@ -1896,72 +2767,127 @@ export class App implements OnInit, OnDestroy {
   }
 
   saveEditResult() {
-    if (this.editResultForm.invalid) return;
+    if (this.editResultSaving()) return;
+    this.editResultForm.markAllAsTouched();
     const v = this.editResultForm.value;
-    const KUOTA_SOAL = 20;
-    const benar = Math.min(Math.max(Number(v.totalBenar) || 0, 0), KUOTA_SOAL);
-    const salah = v.totalSalah !== undefined && !isNaN(Number(v.totalSalah))
-      ? Math.max(0, Number(v.totalSalah))
-      : KUOTA_SOAL - benar;
-    const nilaiAkhir = v.nilaiAkhir !== undefined && !isNaN(Number(v.nilaiAkhir))
-      ? Math.min(100, Math.max(0, Number(v.nilaiAkhir)))
-      : Math.round((benar / KUOTA_SOAL) * 100);
-    const totalDetik = (Number(v.waktuMenit) || 0) * 60 + (Number(v.waktuDetik) || 0);
 
-    const targetRowIndex = Number(v.rowIndex);
-    const targetIdHasil = String(v.idHasil || '');
+    const namaAnak = String(v.namaAnak || '').trim();
+    const namaSekolah = String(v.namaSekolah || '').trim();
+    const kota = String(v.kota || '').trim() || 'INDONESIA';
+    const kategoriKelas = String(v.kategoriKelas || '').trim();
+    const jenisUjian = String(v.jenisUjian || '').trim();
+    const mataPelajaran = String(v.mataPelajaran || '').trim();
+    const nilaiAkhir = Number(v.nilaiAkhir);
+    const totalBenar = Number(v.totalBenar);
+    const totalSalah = Number(v.totalSalah);
+    const waktuMenit = Number(v.waktuMenit);
+    const waktuDetikPart = Number(v.waktuDetik);
+    const pelanggaranTab = Number(v.pelanggaranTab);
+    const predikatJuaraAdmin = String(v.predikatJuaraAdmin ?? '').trim();
+    const statusTiketFinal = v.statusTiketFinal === 'AKTIF_LUNAS' ? 'AKTIF_LUNAS' : 'TERKUNCI';
 
-    // 1. Immutable update in main state (adminResults) using .map()
-    this.adminResults.update(list =>
-      list.map(item => {
-        const isMatch = (targetIdHasil && item.idHasil === targetIdHasil) ||
-                        (targetRowIndex && item.rowIndex === targetRowIndex);
-        if (isMatch) {
-          return {
-            ...item,
-            totalBenar: benar,
-            totalSalah: salah,
-            nilaiAkhir,
-            waktuDetik: totalDetik
-          };
-        }
-        return item;
-      })
-    );
-
-    // 2. Persist to localStorage
-    try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        localStorage.setItem('cbt_cached_admin_results', JSON.stringify(this.adminResults()));
-      }
-    } catch (e) {
-      console.debug('Failed to cache results to localStorage', e);
+    if (!namaAnak) {
+      this.editResultError.set('Nama peserta wajib diisi.');
+      return;
+    }
+    if (!namaSekolah) {
+      this.editResultError.set('Asal sekolah wajib diisi.');
+      return;
+    }
+    if (!kategoriKelas || !jenisUjian || !mataPelajaran) {
+      this.editResultError.set('Kategori kelas, babak ujian, dan mata pelajaran wajib dipilih.');
+      return;
+    }
+    if (!Number.isFinite(nilaiAkhir) || nilaiAkhir < 0 || nilaiAkhir > 100) {
+      this.editResultError.set('Nilai akhir harus berada di rentang 0 sampai 100.');
+      return;
+    }
+    if (!Number.isFinite(totalBenar) || totalBenar < 0 || totalBenar > 20) {
+      this.editResultError.set('Total benar harus berada di rentang 0 sampai 20.');
+      return;
+    }
+    if (!Number.isFinite(totalSalah) || totalSalah < 0 || totalSalah > 20) {
+      this.editResultError.set('Total salah harus berada di rentang 0 sampai 20.');
+      return;
+    }
+    if (!Number.isFinite(waktuMenit) || waktuMenit < 0 || !Number.isFinite(waktuDetikPart) || waktuDetikPart < 0 || waktuDetikPart > 59) {
+      this.editResultError.set('Durasi waktu tidak valid (menit >= 0, detik 0 - 59).');
+      return;
+    }
+    if (!Number.isFinite(pelanggaranTab) || pelanggaranTab < 0) {
+      this.editResultError.set('Jumlah pelanggaran tab tidak boleh negatif.');
+      return;
     }
 
-    // 3. Persist directly to backend database API
-    this.cbtService
-      .updateSingleResult({
-        rowIndex: targetRowIndex,
-        idHasil: targetIdHasil,
-        nilaiAkhir,
-        totalBenar: benar,
-        totalSalah: salah,
-        waktuDetik: totalDetik
-      })
-      .subscribe({
-        next: res => {
-          if (res.status === 'success') {
-            this.showToast(res.message || 'Data rekapitulasi hasil ujian berhasil diperbarui!', false);
-            this.showEditResultModal.set(false);
-            this.loadAdminData();
-          } else {
-            this.showToast(res.message || 'Gagal menyimpan perubahan.', true);
+    const totalDetik = Math.round(waktuMenit) * 60 + Math.round(waktuDetikPart);
+    const targetRowIndex = Number(v.rowIndex) || 0;
+    const targetIdHasil = String(v.idHasil || '').trim();
+
+    const payload: EditableResultPayload = {
+      rowIndex: targetRowIndex,
+      idHasil: targetIdHasil,
+      namaAnak,
+      namaSekolah,
+      kota,
+      kategoriKelas,
+      jenisUjian,
+      mataPelajaran,
+      nilaiAkhir: Math.round(nilaiAkhir),
+      totalBenar: Math.round(totalBenar),
+      totalSalah: Math.round(totalSalah),
+      waktuDetik: totalDetik,
+      pelanggaranTab: Math.round(pelanggaranTab),
+      predikatJuaraAdmin,
+      statusTiketFinal,
+    };
+
+    this.editResultError.set('');
+    this.editResultSaving.set(true);
+    this.beginAdminMutation();
+
+    this.cbtService.updateSingleResult(payload).subscribe({
+      next: res => {
+        this.editResultSaving.set(false);
+        if (res.status === 'success') {
+          const updatedRow: ExamResult | undefined = res.result || res.updated;
+          if (updatedRow) {
+            this.adminResults.update(list =>
+              list.map(item => {
+                const isMatch =
+                  (targetIdHasil && item.idHasil === targetIdHasil) ||
+                  (targetRowIndex > 0 && item.rowIndex === targetRowIndex);
+                return isMatch ? { ...item, ...updatedRow } : item;
+              })
+            );
           }
-        },
-        error: err => {
-          this.showToast('Gagal update ke server: ' + (err.error?.message || err.message), true);
+          if (res.student) {
+            const updatedStudent: Student = res.student;
+            this.adminStudents.update(list =>
+              list.map(st =>
+                st.idSiswa === updatedStudent.idSiswa ||
+                String(st.tokenAkses || '').toUpperCase() === String(updatedStudent.tokenAkses || '').toUpperCase()
+                  ? { ...st, ...updatedStudent }
+                  : st
+              )
+            );
+          }
+          this.showToast(res.message || 'Data rekapitulasi hasil ujian berhasil diperbarui!', false);
+          this.showEditResultModal.set(false);
+        } else {
+          const msg = res.message || 'Gagal menyimpan perubahan data rekapitulasi.';
+          this.editResultError.set(msg);
+          this.showToast(msg, true);
         }
-      });
+        this.endAdminMutation(true);
+      },
+      error: err => {
+        this.editResultSaving.set(false);
+        const msg = err.error?.message || err.message || 'Terjadi kesalahan saat menyimpan ke server.';
+        this.editResultError.set(msg);
+        this.showToast('Gagal update ke server: ' + msg, true);
+        this.endAdminMutation(true);
+      }
+    });
   }
 
   isAllResultRowsSelected(): boolean {
@@ -2016,14 +2942,15 @@ export class App implements OnInit, OnDestroy {
     this.adminResults.update(list => list.filter(item => item.idHasil !== r.idHasil && !(r.tokenAkses && item.tokenAkses === r.tokenAkses && item.jenisUjian === r.jenisUjian)));
     this.selectedResultIds.update(ids => ids.filter(id => id !== r.idHasil));
 
+    this.beginAdminMutation();
     this.cbtService.deleteResult(r.idHasil, r.tokenAkses, r.rowIndex).subscribe({
       next: res => {
         this.showToast(res.message || 'Hasil ujian berhasil dihapus!', res.status !== 'success');
-        this.loadAdminData();
+        this.endAdminMutation(true);
       },
       error: err => {
         this.showToast('Gagal menghapus hasil: ' + (err.error?.message || err.message), true);
-        this.loadAdminData();
+        this.endAdminMutation(true);
       }
     });
   }
@@ -2056,14 +2983,15 @@ export class App implements OnInit, OnDestroy {
     this.adminResults.update(list => list.filter(item => !idSet.has(item.idHasil)));
     this.selectedResultIds.set([]);
 
+    this.beginAdminMutation();
     this.cbtService.deleteResultsBulk(ids).subscribe({
       next: res => {
         this.showToast(res.message || `${ids.length} hasil ujian berhasil dihapus!`, res.status !== 'success');
-        this.loadAdminData();
+        this.endAdminMutation(true);
       },
       error: err => {
         this.showToast('Gagal menghapus massal: ' + (err.error?.message || err.message), true);
-        this.loadAdminData();
+        this.endAdminMutation(true);
       }
     });
   }
@@ -2096,14 +3024,15 @@ export class App implements OnInit, OnDestroy {
     this.adminResults.set([]);
     this.selectedResultIds.set([]);
 
+    this.beginAdminMutation();
     this.cbtService.deleteResultsBulk(ids).subscribe({
       next: res => {
         this.showToast(res.message || 'Seluruh data hasil ujian berhasil dikosongkan.', res.status !== 'success');
-        this.loadAdminData();
+        this.endAdminMutation(true);
       },
       error: err => {
         this.showToast('Gagal mengosongkan hasil ujian: ' + (err.error?.message || err.message), true);
-        this.loadAdminData();
+        this.endAdminMutation(true);
       }
     });
   }
@@ -2137,9 +3066,23 @@ export class App implements OnInit, OnDestroy {
   // Sub-Tab 2: Peserta & Final Ticket Management
   // -------------------------------------------------------------
   isStudentSelected(s: Student): boolean {
+    const ids = this.selectedStudentIds();
     const tokens = this.selectedStudentTokens();
     const rows = this.selectedStudentRows();
-    return (s.tokenAkses && tokens.includes(s.tokenAkses)) || (s.rowIndex !== undefined && rows.includes(s.rowIndex));
+    const tokenUpper = String(s.tokenAkses || '').trim().toUpperCase();
+    return (
+      (Boolean(s.idSiswa) && ids.includes(s.idSiswa)) ||
+      (Boolean(tokenUpper) && tokens.some(t => String(t || '').trim().toUpperCase() === tokenUpper)) ||
+      (s.rowIndex !== undefined && s.rowIndex > 0 && rows.includes(s.rowIndex))
+    );
+  }
+
+  getSelectedStudentsList(): Student[] {
+    return this.adminStudents().filter(s => this.isStudentSelected(s));
+  }
+
+  getSelectedStudentsCount(): number {
+    return this.getSelectedStudentsList().length;
   }
 
   isAllStudentsSelected(): boolean {
@@ -2151,57 +3094,244 @@ export class App implements OnInit, OnDestroy {
   toggleSelectAllStudents(checked: boolean) {
     if (checked) {
       const list = this.filteredStudentsList();
-      this.selectedStudentRows.set(list.map(s => s.rowIndex || 0));
+      this.selectedStudentIds.set(list.map(s => s.idSiswa).filter(Boolean));
       this.selectedStudentTokens.set(list.map(s => s.tokenAkses).filter(Boolean));
+      this.selectedStudentRows.set(list.map(s => s.rowIndex || 0).filter(r => r > 0));
     } else {
-      this.selectedStudentRows.set([]);
+      this.selectedStudentIds.set([]);
       this.selectedStudentTokens.set([]);
+      this.selectedStudentRows.set([]);
     }
   }
 
   toggleSingleStudentSelect(s: Student, checked: boolean) {
-    const curRows = [...this.selectedStudentRows()];
+    const curIds = [...this.selectedStudentIds()];
     const curTokens = [...this.selectedStudentTokens()];
-    const rIdx = s.rowIndex || 0;
+    const curRows = [...this.selectedStudentRows()];
+    const id = s.idSiswa;
     const token = s.tokenAkses;
+    const rIdx = s.rowIndex || 0;
 
     if (checked) {
-      if (!curRows.includes(rIdx)) curRows.push(rIdx);
+      if (id && !curIds.includes(id)) curIds.push(id);
       if (token && !curTokens.includes(token)) curTokens.push(token);
+      if (rIdx > 0 && !curRows.includes(rIdx)) curRows.push(rIdx);
     } else {
-      const idxR = curRows.indexOf(rIdx);
-      if (idxR >= 0) curRows.splice(idxR, 1);
+      if (id) {
+        const idxI = curIds.indexOf(id);
+        if (idxI >= 0) curIds.splice(idxI, 1);
+      }
       if (token) {
-        const idxT = curTokens.indexOf(token);
+        const idxT = curTokens.findIndex(t => t.toUpperCase() === token.toUpperCase());
         if (idxT >= 0) curTokens.splice(idxT, 1);
       }
+      if (rIdx > 0) {
+        const idxR = curRows.indexOf(rIdx);
+        if (idxR >= 0) curRows.splice(idxR, 1);
+      }
     }
-    this.selectedStudentRows.set(curRows);
+    this.selectedStudentIds.set(curIds);
     this.selectedStudentTokens.set(curTokens);
+    this.selectedStudentRows.set(curRows);
   }
 
-  toggleStudentFinalIndividual(rowIndex: number) {
-    this.cbtService.toggleStudentFinalTicket(rowIndex).subscribe({
+  getResultFinalTicketStatus(r: ExamResult): 'AKTIF_LUNAS' | 'TERKUNCI' {
+    const rToken = String(r.tokenAkses || '').trim().toUpperCase();
+    const stu = this.adminStudents().find(
+      s =>
+        (rToken && rToken !== '-' && String(s.tokenAkses || '').trim().toUpperCase() === rToken) ||
+        (s.namaAnak === r.namaAnak && (!r.noWa || s.noWa === r.noWa))
+    );
+    if (stu) return stu.statusTiketFinal === 'AKTIF_LUNAS' ? 'AKTIF_LUNAS' : 'TERKUNCI';
+    return r.statusTiketFinal === 'AKTIF_LUNAS' ? 'AKTIF_LUNAS' : 'TERKUNCI';
+  }
+
+  private applyFinalStatusOptimistically(targets: Student[], newStatus: 'AKTIF_LUNAS' | 'TERKUNCI') {
+    const targetIds = new Set(targets.map(s => s.idSiswa).filter(Boolean));
+    const targetTokens = new Set(targets.map(s => String(s.tokenAkses || '').trim().toUpperCase()).filter(Boolean));
+
+    const isMatchedStudent = (s: Student) =>
+      (Boolean(s.idSiswa) && targetIds.has(s.idSiswa)) ||
+      (Boolean(s.tokenAkses) && targetTokens.has(String(s.tokenAkses).trim().toUpperCase()));
+
+    this.adminStudents.update(list =>
+      list.map(s => (isMatchedStudent(s) ? { ...s, statusTiketFinal: newStatus } : s))
+    );
+
+    this.adminResults.update(list =>
+      list.map(r => {
+        const rt = String(r.tokenAkses || '').trim().toUpperCase();
+        return rt && targetTokens.has(rt) ? { ...r, statusTiketFinal: newStatus } : r;
+      })
+    );
+
+    const detail = this.selectedStudentDetail();
+    if (detail && isMatchedStudent(detail)) {
+      this.selectedStudentDetail.set({ ...detail, statusTiketFinal: newStatus });
+    }
+    const prevCert = this.previewCertStudent();
+    if (prevCert && isMatchedStudent(prevCert)) {
+      this.previewCertStudent.set({ ...prevCert, statusTiketFinal: newStatus });
+    }
+    const actCert = this.activeCertStudent();
+    if (actCert && isMatchedStudent(actCert)) {
+      this.activeCertStudent.set({ ...actCert, statusTiketFinal: newStatus });
+    }
+    const curStu = this.currentStudent();
+    if (curStu && isMatchedStudent(curStu)) {
+      this.currentStudent.set({ ...curStu, statusTiketFinal: newStatus });
+    }
+  }
+
+  getStudentSubjects(student: Student | null | undefined): string[] {
+    if (!student) return [];
+    return parseStudentSubjects(student.pilihanMapel);
+  }
+
+  getStudentQuotaEntries(student: Student | null | undefined): { mapel: string; used: number; limit: number }[] {
+    if (!student) return [];
+    const limit = Math.max(1, Number(student.batasKuota) || Number(this.systemConfig().BATAS_KUOTA_UJIAN) || 2);
+    const map = getQuotaMapForStudent(student);
+    return Object.entries(map).map(([mapel, used]) => ({ mapel, used, limit }));
+  }
+
+  getStudentFinalTicketStatusForMapel(
+    student: Student | null | undefined,
+    mapel: string
+  ): 'AKTIF_LUNAS' | 'TERKUNCI' {
+    return getFinalTicketStatusForSubject(student, mapel);
+  }
+
+  getStudentPaidSubjects(student: Student | null | undefined): string[] {
+    return getPaidFinalSubjects(student);
+  }
+
+  toggleStudentFinalForMapel(student: Student, mapel: string) {
+    const currentStatus = getFinalTicketStatusForSubject(student, mapel);
+    const nextStatus: 'AKTIF_LUNAS' | 'TERKUNCI' =
+      currentStatus === 'AKTIF_LUNAS' ? 'TERKUNCI' : 'AKTIF_LUNAS';
+
+    const updatedLocal = applyFinalTicketStatusForSubject(student, nextStatus, mapel);
+    this.adminStudents.update((list) =>
+      list.map((s) =>
+        s.idSiswa === student.idSiswa || s.tokenAkses === student.tokenAkses ? updatedLocal : s
+      )
+    );
+    const detail = this.selectedStudentDetail();
+    if (detail && (detail.idSiswa === student.idSiswa || detail.tokenAkses === student.tokenAkses)) {
+      this.selectedStudentDetail.set(updatedLocal);
+    }
+
+    this.beginAdminMutation();
+    this.cbtService
+      .toggleStudentFinalTicket({
+        idSiswa: student.idSiswa,
+        tokenAkses: student.tokenAkses,
+        rowIndex: student.rowIndex,
+        status: nextStatus,
+        mataPelajaran: mapel,
+      })
+      .subscribe({
+        next: (res) => {
+          this.showToast(res.message, res.status !== 'success');
+          if (res.status === 'success' && res.student) {
+            this.adminStudents.update((list) =>
+              list.map((s) =>
+                s.idSiswa === res.student.idSiswa || s.tokenAkses === res.student.tokenAkses
+                  ? res.student
+                  : s
+              )
+            );
+            const det = this.selectedStudentDetail();
+            if (det && (det.idSiswa === res.student.idSiswa || det.tokenAkses === res.student.tokenAkses)) {
+              this.selectedStudentDetail.set(res.student);
+            }
+          }
+          this.endAdminMutation(true);
+        },
+        error: (err) => {
+          this.showToast('Gagal mengubah tiket per mapel: ' + (err.error?.message || err.message), true);
+          this.endAdminMutation(true);
+        },
+      });
+  }
+
+  toggleStudentFinalIndividual(target: Student | number, explicitStatus?: 'AKTIF_LUNAS' | 'TERKUNCI') {
+    const stuObj =
+      typeof target === 'object' && target !== null
+        ? target
+        : this.adminStudents().find(s => s.rowIndex === Number(target));
+
+    if (!stuObj && (typeof target !== 'number' || target <= 0)) {
+      this.showToast('Data peserta tidak ditemukan untuk diubah statusnya.', true);
+      return;
+    }
+
+    const nextStatus: 'AKTIF_LUNAS' | 'TERKUNCI' = explicitStatus
+      ? explicitStatus
+      : stuObj?.statusTiketFinal === 'AKTIF_LUNAS'
+        ? 'TERKUNCI'
+        : 'AKTIF_LUNAS';
+
+    if (stuObj) {
+      this.applyFinalStatusOptimistically([stuObj], nextStatus);
+    }
+
+    const payload = stuObj
+      ? {
+          idSiswa: stuObj.idSiswa,
+          tokenAkses: stuObj.tokenAkses,
+          rowIndex: stuObj.rowIndex,
+          status: explicitStatus
+        }
+      : { rowIndex: target as number, status: explicitStatus };
+
+    this.beginAdminMutation();
+    this.cbtService.toggleStudentFinalTicket(payload).subscribe({
       next: res => {
         this.showToast(res.message, res.status !== 'success');
-        this.loadAdminData();
+        if (res.status === 'success' && res.student && res.newStatus) {
+          this.applyFinalStatusOptimistically([res.student], res.newStatus);
+        }
+        this.endAdminMutation(true);
       },
-      error: err => this.showToast('Gagal mengubah tiket: ' + err.message, true)
+      error: err => {
+        this.showToast('Gagal mengubah tiket: ' + (err.error?.message || err.message), true);
+        this.endAdminMutation(true);
+      }
     });
   }
 
   bulkUpdateFinalTickets(status: 'AKTIF_LUNAS' | 'TERKUNCI') {
-    const list = this.selectedStudentRows();
-    if (!list.length) {
+    const targetStudents = this.getSelectedStudentsList();
+    if (!targetStudents.length) {
       this.showToast('Pilih minimal satu peserta dengan mencentang kotak!', true);
       return;
     }
-    this.cbtService.bulkFinalTicket(list, status).subscribe({
+
+    this.isUpdatingFinalTickets.set(true);
+    this.applyFinalStatusOptimistically(targetStudents, status);
+
+    const targets = targetStudents.map(s => ({
+      idSiswa: s.idSiswa,
+      tokenAkses: s.tokenAkses,
+      rowIndex: s.rowIndex
+    }));
+    const ids = targetStudents.map(s => s.idSiswa).filter(Boolean);
+    const tokens = targetStudents.map(s => s.tokenAkses).filter(Boolean);
+
+    this.beginAdminMutation();
+    this.cbtService.bulkFinalTicket(targets, status, { ids, tokens, targets }).subscribe({
       next: res => {
+        this.isUpdatingFinalTickets.set(false);
         this.showToast(res.message, res.status !== 'success');
-        this.loadAdminData();
+        this.endAdminMutation(true);
       },
-      error: err => this.showToast('Gagal bulk update: ' + err.message, true)
+      error: err => {
+        this.isUpdatingFinalTickets.set(false);
+        this.showToast('Gagal bulk update: ' + (err.error?.message || err.message), true);
+        this.endAdminMutation(true);
+      }
     });
   }
 
@@ -2218,24 +3348,32 @@ export class App implements OnInit, OnDestroy {
       confirmButtonText: 'Ya, Reset Semua Kuota',
       onConfirm: () => {
         this.deleteConfirmModal.set(null);
+        this.beginAdminMutation();
         this.cbtService.resetQuota('MASSAL').subscribe({
           next: res => {
             this.showToast(res.message, false);
-            this.loadAdminData();
+            this.endAdminMutation(true);
           },
-          error: err => this.showToast('Gagal reset: ' + err.message, true)
+          error: err => {
+            this.showToast('Gagal reset: ' + err.message, true);
+            this.endAdminMutation(true);
+          }
         });
       }
     });
   }
 
   resetSingleQuota(token: string) {
+    this.beginAdminMutation();
     this.cbtService.resetQuota('INDIVIDU', token).subscribe({
       next: res => {
         this.showToast(res.message, false);
-        this.loadAdminData();
+        this.endAdminMutation(true);
       },
-      error: err => this.showToast('Gagal reset: ' + err.message, true)
+      error: err => {
+        this.showToast('Gagal reset: ' + err.message, true);
+        this.endAdminMutation(true);
+      }
     });
   }
 
@@ -2259,39 +3397,68 @@ export class App implements OnInit, OnDestroy {
 
   executeDeleteSingleStudent(s: Student) {
     this.deleteConfirmModal.set(null);
-    // Optimistic update
-    this.adminStudents.update(list => list.filter(item => item.idSiswa !== s.idSiswa && item.tokenAkses !== s.tokenAkses));
-    this.adminResults.update(list => list.filter(r => r.tokenAkses !== s.tokenAkses));
-    this.selectedStudentRows.update(rows => rows.filter(r => r !== s.rowIndex));
-    this.selectedStudentTokens.update(toks => toks.filter(t => t !== s.tokenAkses));
+    const targetTokenUpper = String(s.tokenAkses || '').trim().toUpperCase();
+    const hasValidToken = Boolean(targetTokenUpper && targetTokenUpper !== '-');
 
-    this.cbtService.deleteStudent(s.idSiswa, s.tokenAkses, s.rowIndex).subscribe({
-      next: res => {
-        this.showToast(res.message || 'Peserta berhasil dihapus!', res.status !== 'success');
-        this.loadAdminData();
-      },
-      error: err => {
-        this.showToast('Gagal menghapus peserta: ' + (err.error?.message || err.message), true);
-        this.loadAdminData();
-      }
-    });
+    // Optimistic update (strictly match target student only)
+    this.adminStudents.update(list =>
+      list.filter(item => {
+        if (s.idSiswa && item.idSiswa === s.idSiswa) return false;
+        if (hasValidToken && String(item.tokenAkses || '').trim().toUpperCase() === targetTokenUpper) return false;
+        return true;
+      })
+    );
+    if (hasValidToken) {
+      this.adminResults.update(list =>
+        list.filter(r => String(r.tokenAkses || '').trim().toUpperCase() !== targetTokenUpper)
+      );
+    }
+    this.selectedStudentIds.update(ids => ids.filter(id => id !== s.idSiswa));
+    this.selectedStudentRows.update(rows => rows.filter(r => r !== s.rowIndex));
+    this.selectedStudentTokens.update(toks =>
+      toks.filter(t => String(t || '').trim().toUpperCase() !== targetTokenUpper)
+    );
+    if (
+      this.selectedStudentDetail() &&
+      ((s.idSiswa && this.selectedStudentDetail()?.idSiswa === s.idSiswa) ||
+        (hasValidToken &&
+          String(this.selectedStudentDetail()?.tokenAkses || '').trim().toUpperCase() === targetTokenUpper))
+    ) {
+      this.selectedStudentDetail.set(null);
+      this.showStudentDetailModal.set(false);
+    }
+
+    this.beginAdminMutation();
+    this.cbtService
+      .deleteStudent(s.idSiswa, s.tokenAkses, s.rowIndex, {
+        namaAnak: s.namaAnak,
+        noWa: s.noWa,
+      })
+      .subscribe({
+        next: res => {
+          if (res.status === 'success') {
+            if (Array.isArray(res.students)) {
+              this.adminStudents.set(res.students);
+              this.reconcileAdminSelectionsAndModals(res.students);
+            }
+            if (Array.isArray(res.results)) {
+              this.adminResults.set(res.results);
+            }
+          }
+          this.showToast(res.message || 'Peserta berhasil dihapus!', res.status !== 'success');
+          this.endAdminMutation(true);
+        },
+        error: err => {
+          this.showToast('Gagal menghapus peserta: ' + (err.error?.message || err.message), true);
+          this.endAdminMutation(true);
+        }
+      });
   }
 
   bulkDeleteStudents() {
-    const selectedTokens = this.selectedStudentTokens();
-    const selectedRows = this.selectedStudentRows();
-    if (!selectedTokens.length && !selectedRows.length) {
-      this.showToast('Centang minimal satu peserta yang ingin dihapus!', true);
-      return;
-    }
-
-    const targetStudents = this.adminStudents().filter(s => 
-      (s.tokenAkses && selectedTokens.includes(s.tokenAkses)) || 
-      (s.rowIndex !== undefined && selectedRows.includes(s.rowIndex))
-    );
-
+    const targetStudents = this.getSelectedStudentsList();
     if (!targetStudents.length) {
-      this.showToast('Tidak ada data peserta yang cocok untuk dihapus!', true);
+      this.showToast('Centang minimal satu peserta yang ingin dihapus!', true);
       return;
     }
 
@@ -2314,24 +3481,54 @@ export class App implements OnInit, OnDestroy {
   executeBulkDeleteStudents(targetStudents: Student[]) {
     this.deleteConfirmModal.set(null);
     const targetIds = new Set(targetStudents.map(s => s.idSiswa).filter(Boolean));
-    const targetTokens = new Set(targetStudents.map(s => s.tokenAkses).filter(Boolean));
+    const targetTokens = new Set(
+      targetStudents
+        .map(s => String(s.tokenAkses || '').trim().toUpperCase())
+        .filter(t => t && t !== '-')
+    );
 
     // Optimistic update
-    this.adminStudents.update(list => list.filter(s => !targetIds.has(s.idSiswa) && !targetTokens.has(s.tokenAkses)));
-    this.adminResults.update(list => list.filter(r => !targetTokens.has(r.tokenAkses)));
+    this.adminStudents.update(list =>
+      list.filter(s => {
+        if (s.idSiswa && targetIds.has(s.idSiswa)) return false;
+        const tok = String(s.tokenAkses || '').trim().toUpperCase();
+        if (tok && tok !== '-' && targetTokens.has(tok)) return false;
+        return true;
+      })
+    );
+    this.adminResults.update(list =>
+      list.filter(r => !targetTokens.has(String(r.tokenAkses || '').trim().toUpperCase()))
+    );
+    this.selectedStudentIds.set([]);
     this.selectedStudentRows.set([]);
     this.selectedStudentTokens.set([]);
 
-    // Collect identifier list (idSiswa or tokenAkses)
-    const idList = targetStudents.map(s => s.idSiswa || s.tokenAkses);
-    this.cbtService.deleteStudentsBulk(idList).subscribe({
+    const idList = targetStudents.map(s => s.idSiswa || s.tokenAkses).filter(Boolean);
+    const targets = targetStudents.map(s => ({
+      idSiswa: s.idSiswa,
+      tokenAkses: s.tokenAkses,
+      rowIndex: s.rowIndex,
+      namaAnak: s.namaAnak,
+      noWa: s.noWa,
+    }));
+    this.beginAdminMutation();
+    this.cbtService.deleteStudentsBulk(idList, targets).subscribe({
       next: res => {
+        if (res.status === 'success') {
+          if (Array.isArray(res.students)) {
+            this.adminStudents.set(res.students);
+            this.reconcileAdminSelectionsAndModals(res.students);
+          }
+          if (Array.isArray(res.results)) {
+            this.adminResults.set(res.results);
+          }
+        }
         this.showToast(res.message || `${targetStudents.length} peserta berhasil dihapus!`, res.status !== 'success');
-        this.loadAdminData();
+        this.endAdminMutation(true);
       },
       error: err => {
         this.showToast('Gagal menghapus peserta massal: ' + (err.error?.message || err.message), true);
-        this.loadAdminData();
+        this.endAdminMutation(true);
       }
     });
   }
@@ -2339,7 +3536,8 @@ export class App implements OnInit, OnDestroy {
   // -------------------------------------------------------------
   // Sub-Tab 3: Bank Soal, Excel & AI Generator
   // -------------------------------------------------------------
-  downloadQuestionTemplate() {
+  async downloadQuestionTemplate() {
+    const XLSX = await import('xlsx');
     const rows = [
       [
         'ID_Soal', 'Nomor_Soal', 'Jenis_Ujian', 'Mata_Pelajaran', 'Kategori_Kelas',
@@ -2375,8 +3573,9 @@ export class App implements OnInit, OnDestroy {
     if (!file) return;
 
     const reader = new FileReader();
-    reader.onload = e => {
+    reader.onload = async e => {
       try {
+        const XLSX = await import('xlsx');
         const data = new Uint8Array(e.target?.result as ArrayBuffer);
         const workbook = XLSX.read(data, { type: 'array' });
         const sheet = workbook.Sheets[workbook.SheetNames[0]];
@@ -2401,7 +3600,8 @@ export class App implements OnInit, OnDestroy {
     reader.readAsArrayBuffer(file);
   }
 
-  exportQuestionsExcel() {
+  async exportQuestionsExcel() {
+    const XLSX = await import('xlsx');
     const qList = this.adminQuestions();
     const rows = [
       [
@@ -2429,6 +3629,7 @@ export class App implements OnInit, OnDestroy {
       return;
     }
     const val = this.manualQuestionForm.value;
+    this.beginAdminMutation();
     this.cbtService.saveQuestion(val as any).subscribe({
       next: res => {
         this.showToast(res.message, false);
@@ -2441,9 +3642,12 @@ export class App implements OnInit, OnDestroy {
           bobot: 5,
           kunciJawaban: 'A'
         });
-        this.loadAdminData();
+        this.endAdminMutation(true);
       },
-      error: err => this.showToast('Gagal simpan: ' + err.message, true)
+      error: err => {
+        this.showToast('Gagal simpan: ' + err.message, true);
+        this.endAdminMutation(false);
+      }
     });
   }
 
@@ -2512,14 +3716,15 @@ export class App implements OnInit, OnDestroy {
     });
     this.selectedQuestionIds.update(ids => ids.filter(id => id !== idSoal));
 
+    this.beginAdminMutation();
     this.cbtService.deleteQuestion(idSoal).subscribe({
       next: res => {
         this.showToast(res.message || 'Butir soal berhasil dihapus!', res.status !== 'success');
-        this.loadAdminData();
+        this.endAdminMutation(true);
       },
       error: err => {
         this.showToast('Gagal menghapus soal: ' + (err.error?.message || err.message), true);
-        this.loadAdminData();
+        this.endAdminMutation(true);
       }
     });
   }
@@ -2578,14 +3783,15 @@ export class App implements OnInit, OnDestroy {
     });
     this.selectedQuestionIds.set([]);
 
+    this.beginAdminMutation();
     this.cbtService.deleteQuestionsBulk(ids).subscribe({
       next: res => {
         this.showToast(res.message || `${ids.length} butir soal berhasil dihapus!`, res.status !== 'success');
-        this.loadAdminData();
+        this.endAdminMutation(true);
       },
       error: err => {
         this.showToast('Gagal menghapus soal massal: ' + (err.error?.message || err.message), true);
-        this.loadAdminData();
+        this.endAdminMutation(true);
       }
     });
   }
@@ -3029,8 +4235,16 @@ export class App implements OnInit, OnDestroy {
     this.studentFilterEndDate.set('');
     this.studentFilterKategori.set('ALL');
     this.studentFilterMapel.set('ALL');
+    this.studentFilterExamStage.set('ALL');
     this.pesertaSearchKeyword.set('');
     this.showToast('Filter data peserta di-reset.', false);
+  }
+
+  getStudentCompletedStages(s: Student): string[] {
+    const key = s.idSiswa ? `id:${s.idSiswa}` : '';
+    if (!key) return [];
+    const set = this.studentCompletedStagesMap().get(key);
+    return set ? Array.from(set) : [];
   }
 
   openStudentDetail(s: Student) {
@@ -3048,6 +4262,7 @@ export class App implements OnInit, OnDestroy {
       tokenAkses: s.tokenAkses,
       rowIndex: s.rowIndex || 0,
       namaAnak: s.namaAnak,
+      nisn: s.nisn || '',
       namaWali: s.namaWali,
       namaSekolah: s.namaSekolah,
       alamat: s.alamat || '',
@@ -3069,6 +4284,7 @@ export class App implements OnInit, OnDestroy {
       return;
     }
     const val = this.editStudentForm.value;
+    this.beginAdminMutation();
     this.cbtService.updateStudent(val).subscribe({
       next: res => {
         if (res.status === 'success') {
@@ -3077,12 +4293,16 @@ export class App implements OnInit, OnDestroy {
           if (this.selectedStudentDetail()?.tokenAkses === val.tokenAkses) {
             this.selectedStudentDetail.set(res.student);
           }
-          this.loadAdminData();
+          this.endAdminMutation(true);
         } else {
           this.showToast(res.message, true);
+          this.endAdminMutation(false);
         }
       },
-      error: err => this.showToast('Gagal update data peserta: ' + err.message, true)
+      error: err => {
+        this.showToast('Gagal update data peserta: ' + err.message, true);
+        this.endAdminMutation(false);
+      }
     });
   }
 
@@ -3122,13 +4342,17 @@ export class App implements OnInit, OnDestroy {
       return;
     }
     const val = this.editQuestionForm.value;
+    this.beginAdminMutation();
     this.cbtService.saveQuestion(val as any).subscribe({
       next: res => {
         this.showToast(res.message, res.status !== 'success');
         this.closeEditQuestionModal();
-        this.loadAdminData();
+        this.endAdminMutation(true);
       },
-      error: err => this.showToast('Gagal menyimpan butir soal: ' + err.message, true)
+      error: err => {
+        this.showToast('Gagal menyimpan butir soal: ' + err.message, true);
+        this.endAdminMutation(false);
+      }
     });
   }
 
@@ -3161,13 +4385,17 @@ export class App implements OnInit, OnDestroy {
     const val = this.aiGenForm.value;
     this.showToast(`Meng-generate ${val.jumlah} butir soal ${val.kurikulum} (${val.tingkatKesulitan})...`, false);
 
+    this.beginAdminMutation();
     this.cbtService.generateQuestionsAi(val as any).subscribe({
       next: res => {
         this.showToast(res.message, res.status !== 'success');
         this.closeAiGenerator();
-        this.loadAdminData();
+        this.endAdminMutation(true);
       },
-      error: err => this.showToast('Gagal generate AI: ' + err.message, true)
+      error: err => {
+        this.showToast('Gagal generate AI: ' + err.message, true);
+        this.endAdminMutation(false);
+      }
     });
   }
 
@@ -3183,13 +4411,17 @@ export class App implements OnInit, OnDestroy {
       const raw = this.aiPasteJsonControl.value || '';
       const arr = JSON.parse(raw);
       if (!Array.isArray(arr)) throw new Error('Harus berupa JSON Array');
+      this.beginAdminMutation();
       this.cbtService.importQuestions(arr).subscribe({
         next: res => {
           this.showToast(res.message, false);
           this.closeAiGenerator();
-          this.loadAdminData();
+          this.endAdminMutation(true);
         },
-        error: err => this.showToast('Gagal import JSON: ' + err.message, true)
+        error: err => {
+          this.showToast('Gagal import JSON: ' + err.message, true);
+          this.endAdminMutation(false);
+        }
       });
     } catch (e: any) {
       this.showToast('Format JSON tidak valid: ' + e.message, true);
@@ -3215,12 +4447,16 @@ export class App implements OnInit, OnDestroy {
       CERT_BG_FINAL: v.bgFinal || ''
     };
 
+    this.beginAdminMutation();
     this.cbtService.saveConfig(payload).subscribe({
       next: res => {
         this.showToast(res.message, false);
-        this.loadAdminData();
+        this.endAdminMutation(true);
       },
-      error: err => this.showToast('Gagal simpan konfigurasi: ' + err.message, true)
+      error: err => {
+        this.showToast('Gagal simpan konfigurasi: ' + err.message, true);
+        this.endAdminMutation(false);
+      }
     });
   }
 
@@ -3482,28 +4718,30 @@ export class App implements OnInit, OnDestroy {
   importSyncSnapshotFromPaste() {
     const raw = String(this.externalSyncPasteControl.value || '').trim();
     if (!raw) {
-      this.showToast('Tempel JSON export dari OSN Bot & Command Center terlebih dahulu.', true);
+      this.showToast('Tempel JSON atau daftar kontak tersimpan berformat dari OSN Bot & Command Center terlebih dahulu.', true);
       return;
     }
+    let payload: Record<string, any> | unknown[];
     try {
-      const parsed = JSON.parse(raw);
-      this.isSyncingExternal.set(true);
-      this.cbtService.importExternalSyncSnapshot(parsed).subscribe({
-        next: res => {
-          this.isSyncingExternal.set(false);
-          this.externalSyncPasteControl.setValue('');
-          this.showSnapshotImportBox.set(false);
-          this.showToast(res.message || 'Serah terima data JSON berhasil disinkronkan!', false);
-          this.loadAdminData();
-        },
-        error: err => {
-          this.isSyncingExternal.set(false);
-          this.showToast('Gagal mengimpor snapshot: ' + err.message, true);
-        }
-      });
+      payload = JSON.parse(raw);
     } catch {
-      this.showToast('Format JSON tidak valid. Pastikan menyalin seluruh isi JSON export.', true);
+      // Allow plain-text formatted saved contacts (dash/pipe/underscore, key-value blocks, or vCard)
+      payload = { contactsText: raw };
     }
+    this.isSyncingExternal.set(true);
+    this.cbtService.importExternalSyncSnapshot(payload).subscribe({
+      next: res => {
+        this.isSyncingExternal.set(false);
+        this.externalSyncPasteControl.setValue('');
+        this.showSnapshotImportBox.set(false);
+        this.showToast(res.message || 'Data peserta & kontak tersimpan berhasil disinkronkan!', false);
+        this.loadAdminData();
+      },
+      error: err => {
+        this.isSyncingExternal.set(false);
+        this.showToast('Gagal mengimpor data: ' + err.message, true);
+      }
+    });
   }
 
   uploadSyncSnapshotFile(event: Event) {
@@ -3512,65 +4750,74 @@ export class App implements OnInit, OnDestroy {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      try {
-        const parsed = JSON.parse(String(reader.result || ''));
-        this.isSyncingExternal.set(true);
-        this.cbtService.importExternalSyncSnapshot(parsed).subscribe({
-          next: res => {
-            this.isSyncingExternal.set(false);
-            if (input) input.value = '';
-            this.showToast(res.message || 'File data OSN Bot & Command Center berhasil diserahkan & digabung!', false);
-            this.loadAdminData();
-          },
-          error: err => {
-            this.isSyncingExternal.set(false);
-            if (input) input.value = '';
-            this.showToast('Gagal menyerahkan data file JSON: ' + err.message, true);
-          }
-        });
-      } catch {
+      const text = String(reader.result || '').trim();
+      if (!text) {
         if (input) input.value = '';
-        this.showToast('File bukan JSON yang valid.', true);
+        this.showToast('File kosong.', true);
+        return;
       }
+      let payload: Record<string, any> | unknown[];
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        payload = { contactsText: text };
+      }
+      this.isSyncingExternal.set(true);
+      this.cbtService.importExternalSyncSnapshot(payload).subscribe({
+        next: res => {
+          this.isSyncingExternal.set(false);
+          if (input) input.value = '';
+          this.showToast(res.message || 'File data OSN Bot & Command Center berhasil diserahkan & digabung!', false);
+          this.loadAdminData();
+        },
+        error: err => {
+          this.isSyncingExternal.set(false);
+          if (input) input.value = '';
+          this.showToast('Gagal menyerahkan data file: ' + err.message, true);
+        }
+      });
     };
     reader.readAsText(file);
   }
 
   copyCompanionIntegrationSnippet() {
-    const base =
-      typeof window !== 'undefined' && window.location?.origin
-        ? window.location.origin
-        : '';
+    const base = this.canonicalCbtDomain;
     const snippet = [
-      `// Koneksi & Serah Terima Data ke CBT ATMA OSN 2026 (App 8a591da2)`,
-      `// 1) Baca semua data CBT (CORS terbuka):`,
+      `// Koneksi Otomatis 2 Arah ke DASHBOARD LOGIN CBT OSN (${base}/)`,
+      `// App ID: 8a591da2-9b17-45c6-8274-ea1d5f924f88 <-> OSN Bot & Command Center (57949ba7-42ed-4f68-a6a6-b5311e7d8fdc)`,
+      ``,
+      `// 1) Baca semua data CBT terbaru (CORS terbuka):`,
       `const cbtData = await fetch('${base}/api/external-app/export').then(r => r.json());`,
       ``,
-      `// 2) Serahkan data peserta, hasil, soal, info, atau jadwal dari OSN Bot & Command Center:`,
+      `// 2) Ambil daftar peserta yang SUDAH MENDAFTAR namun BELUM UJIAN di babak apapun (follow-up otomatis):`,
+      `const followUpFeed = await fetch('${base}/api/external-app/unexamined').then(r => r.json());`,
+      ``,
+      `// 3) Kirim SEMUA peserta (Pendaftaran Manual, Pendaftaran Otomatis, & Kontak Tersimpan Berformat) agar langsung terdaftar di CBT:`,
       `await fetch('${base}/api/external-app/handover', {`,
       `  method: 'POST',`,
       `  headers: { 'Content-Type': 'application/json' }, // Tambahkan 'x-sync-token' jika Secret diaktifkan`,
       `  body: JSON.stringify({`,
-      `    participants: [...],`,
-      `    results: [...],`,
-      `    questions: [...],`,
-      `    infoItems: [...]`,
+      `    manualRegistrations: [ /* peserta daftar manual */ ],`,
+      `    autoRegistrations: [ /* peserta daftar otomatis bot */ ],`,
+      `    savedContacts: [`,
+      `      // Contoh kontak WA tersimpan berformat:`,
+      `      { jid: '6281234567890@s.whatsapp.net', savedName: 'OSN - NAMA SISWA - SD NEGERI 1 - MTK, IPA - KOTA' }`,
+      `    ]`,
       `  })`,
       `});`,
+      ``,
+      `// Atau kirim langsung daftar kontak tersimpan berformat ke ${base}/api/external-app/contacts`,
     ].join('\n');
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
       navigator.clipboard
         .writeText(snippet)
-        .then(() => this.showToast('Kode koneksi & endpoint serah terima data untuk OSN Bot disalin!', false))
+        .then(() => this.showToast(`Kode koneksi otomatis ke ${base}/ untuk OSN Bot disalin!`, false))
         .catch(() => this.showToast('Gagal menyalin kode koneksi.', true));
     }
   }
 
   copyExternalExportUrl(pathSuffix = '') {
-    const base =
-      typeof window !== 'undefined' && window.location?.origin
-        ? window.location.origin
-        : '';
+    const base = this.canonicalCbtDomain;
     const fullUrl = pathSuffix ? `${base}${pathSuffix}` : this.externalExportFullUrl();
     if (typeof navigator !== 'undefined' && navigator.clipboard) {
       navigator.clipboard
@@ -3578,6 +4825,141 @@ export class App implements OnInit, OnDestroy {
         .then(() => this.showToast(`URL Feed disalin: ${fullUrl}`, false))
         .catch(() => this.showToast('Gagal menyalin URL ke clipboard.', true));
     }
+  }
+
+  getStudentSourceBadge(source?: string): { label: string; cssClass: string } | null {
+    if (source === 'MANUAL') {
+      return { label: 'Bot: Manual', cssClass: 'bg-sky-100 text-sky-800 border-sky-200' };
+    }
+    if (source === 'OTOMATIS') {
+      return { label: 'Bot: Otomatis', cssClass: 'bg-emerald-100 text-emerald-800 border-emerald-200' };
+    }
+    if (source === 'KONTAK_TERSIMPAN') {
+      return { label: 'Kontak WA', cssClass: 'bg-amber-100 text-amber-900 border-amber-200' };
+    }
+    return null;
+  }
+
+  handleOpenPuspresnasApp(event: Event) {
+    const targetUrl = this.puspresnasAppUrl().trim();
+    if (targetUrl) {
+      return;
+    }
+    event.preventDefault();
+    this.showPuspresnasConnectModal.set(true);
+  }
+
+  closePuspresnasConnectModal() {
+    this.showPuspresnasConnectModal.set(false);
+  }
+
+  goToAdminFromPuspresnasModal() {
+    this.showPuspresnasConnectModal.set(false);
+    this.switchLoginRole('ADMIN');
+  }
+
+  applyPuspresnasQuickUrl() {
+    const raw = String(this.puspresnasQuickUrlControl.value || '').trim();
+    if (!raw) {
+      this.showToast(
+        'Tempel URL aplikasi "Pusat Prestasi Nasional" terlebih dahulu (contoh: https://...run.app atau https://ai.studio/apps/...).',
+        true
+      );
+      return;
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      this.showToast('Format URL tidak valid. Wajib diawali https://', true);
+      return;
+    }
+    if (parsed.protocol !== 'https:') {
+      this.showToast('URL wajib menggunakan protokol HTTPS.', true);
+      return;
+    }
+    this.isSyncingPuspresnas.set(true);
+    this.cbtService
+      .updatePuspresnasSyncConfig({
+        enabled: true,
+        autoSync: true,
+        allowFullReadAccess: true,
+        baseUrl: parsed.toString(),
+      })
+      .subscribe({
+        next: res => {
+          this.isSyncingPuspresnas.set(false);
+          const isErr = res.status === 'error';
+          if (!isErr && res.sync?.puspresnas) {
+            const savedAppUrl = String(res.sync.puspresnas.appUrl || '').trim();
+            this.puspresnasAppUrl.set(savedAppUrl);
+            this.puspresnasQuickUrlControl.setValue(savedAppUrl);
+            this.generateCertificateQr(this.previewCertStudent());
+            this.showPuspresnasConnectModal.set(false);
+          }
+          this.showToast(
+            res.message || 'App "Pusat Prestasi Nasional" berhasil ditautkan & disinkronkan!',
+            isErr
+          );
+          this.loadExternalSyncStatus();
+        },
+        error: err => {
+          this.isSyncingPuspresnas.set(false);
+          this.showToast('Gagal menautkan App Pusat Prestasi Nasional: ' + err.message, true);
+        }
+      });
+  }
+
+  savePuspresnasSyncConfig() {
+    const v = this.puspresnasSyncForm.value;
+    const appUrl = String(v.appUrl || '').trim();
+    this.isSyncingPuspresnas.set(true);
+    this.cbtService
+      .updatePuspresnasSyncConfig({
+        enabled: !!v.enabled,
+        autoSync: !!v.autoSync,
+        allowFullReadAccess: !!v.allowFullReadAccess,
+        appUrl,
+        webhookUrl: String(v.webhookUrl || '').trim(),
+        exportUrl: String(v.exportUrl || '').trim()
+      })
+      .subscribe({
+        next: res => {
+          this.isSyncingPuspresnas.set(false);
+          const isErr = res.status === 'error';
+          if (!isErr && res.sync?.puspresnas) {
+            const savedUrl = String(res.sync.puspresnas.appUrl || '').trim();
+            this.puspresnasAppUrl.set(savedUrl);
+            this.puspresnasQuickUrlControl.setValue(savedUrl);
+            this.generateCertificateQr(this.previewCertStudent());
+          }
+          this.showToast(res.message || 'Pengaturan sinkronisasi Puspresnas diperbarui.', isErr);
+          this.loadExternalSyncStatus();
+        },
+        error: err => {
+          this.isSyncingPuspresnas.set(false);
+          this.showToast('Gagal menyimpan konfigurasi Puspresnas: ' + err.message, true);
+        }
+      });
+  }
+
+  triggerManualPuspresnasSync() {
+    this.isSyncingPuspresnas.set(true);
+    this.cbtService.syncPuspresnasNow().subscribe({
+      next: res => {
+        this.isSyncingPuspresnas.set(false);
+        const isErr = res.status === 'error';
+        this.showToast(
+          res.message || `Sinkronisasi ${res.totalParticipants || 0} peserta & ${res.totalCertificates || 0} sertifikat ke Pusat Prestasi Nasional berhasil!`,
+          isErr
+        );
+        this.loadExternalSyncStatus();
+      },
+      error: err => {
+        this.isSyncingPuspresnas.set(false);
+        this.showToast('Gagal menyinkronkan ke Pusat Prestasi Nasional: ' + err.message, true);
+      }
+    });
   }
 
   saveMetaConfig() {
@@ -3654,30 +5036,14 @@ export class App implements OnInit, OnDestroy {
   // E-Certificate & Export Generation
   // -------------------------------------------------------------
   async downloadCertificateForStudent(student: Student, stage: string) {
-    const isAdmin = this.activeScreen() === 'ADMIN';
-    const sudahLunas = this.isTicketFinalPaid(student);
-
-    // 2. Validasi Pembayaran Ticket Final Sebelum Unduh PDF Sertifikat Peserta (Payment Guard)
-    if (!isAdmin && !sudahLunas) {
-      const msg = 'Maaf, Anda belum dapat mengunduh E-Sertifikat. Silakan selesaikan pembayaran/pelunasan Ticket Final terlebih dahulu.';
+    const guard = this.getCertDownloadGuard(student);
+    if (!guard.allowed) {
+      const msg = guard.message;
       this.showToast(msg, true);
       this.portalAlert.set({ text: msg, isError: true });
-      this.openFinalLocked(student.namaAnak, student.tokenAkses);
-      return;
-    }
-
-    const isFinal = (stage || '').toLowerCase().includes('final');
-    const stuRecord = (student || {}) as Record<string, any>;
-    const officialJuara = stuRecord['predikatJuaraAdmin'] || stuRecord['predikatJuara'] || (isFinal ? this.adminSelectedFinalAward() : '');
-
-    // SISTEM DILARANG MENENTUKAN JUARA! Wajib ditentukan oleh Admin sebelum cetak PDF
-    if (isFinal && (!officialJuara || !['JUARA 1', 'JUARA 2', 'JUARA 3'].includes(String(officialJuara).toUpperCase()))) {
-      this.showToast('Sistem dilarang menentukan juara otomatis! Juara Babak Final wajib ditentukan oleh Admin terlebih dahulu (Pilih Juara 1, 2, atau 3).', true);
-      this.portalAlert.set({
-        text: 'Sistem dilarang menentukan juara otomatis. Silakan pilih Juara 1, 2, atau 3 di modal preview sebelum mengunduh sertifikat.',
-        isError: true
-      });
-      this.openCertPreviewModal(student, stage);
+      if (guard.reason === 'unpaid') {
+        this.openFinalLocked(student.namaAnak, student.tokenAkses, student.nisn);
+      }
       return;
     }
 
@@ -3696,6 +5062,10 @@ export class App implements OnInit, OnDestroy {
         return;
       }
       try {
+        const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([
+          import('html2canvas-pro'),
+          import('jspdf'),
+        ]);
         const canvas = await html2canvas(el, {
           scale: 2,
           useCORS: true,
@@ -3750,10 +5120,8 @@ export class App implements OnInit, OnDestroy {
   }
 
   async downloadBatchCertificates() {
-    const selected = this.selectedStudentRows();
-    const students = this.adminStudents().filter(s =>
-      selected.length > 0 ? selected.includes(s.rowIndex || 0) : true
-    );
+    const selectedList = this.getSelectedStudentsList();
+    const students = selectedList.length > 0 ? selectedList : this.adminStudents();
 
     if (!students.length) {
       this.showToast('Tidak ada peserta yang dipilih untuk dicetak!', true);
@@ -3761,18 +5129,6 @@ export class App implements OnInit, OnDestroy {
     }
 
     const stage = this.selectedCertStage();
-    const isFinal = (stage || '').toLowerCase().includes('final');
-    if (isFinal) {
-      const unassigned = students.filter(s => {
-        const rec = s as Record<string, any>;
-        const j = rec['predikatJuaraAdmin'] || rec['predikatJuara'] || this.adminSelectedFinalAward();
-        return !j || !['JUARA 1', 'JUARA 2', 'JUARA 3'].includes(String(j).toUpperCase());
-      });
-      if (unassigned.length > 0) {
-        this.showToast(`Sistem dilarang menentukan juara otomatis! Terdapat ${unassigned.length} peserta babak final yang belum ditetapkan juaranya oleh Admin. Silakan pilih Juara 1, 2, atau 3 terlebih dahulu.`, true);
-        return;
-      }
-    }
 
     const el = document.getElementById('certificateRenderer');
     if (!el) return;
@@ -3780,6 +5136,10 @@ export class App implements OnInit, OnDestroy {
     this.showToast(`Memproses batch sertifikat ${students.length} peserta...`, false);
 
     try {
+      const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([
+        import('html2canvas-pro'),
+        import('jspdf'),
+      ]);
       const pdf = new jsPDF({ orientation: 'landscape', unit: 'px', format: [1123, 794] });
       for (let i = 0; i < students.length; i++) {
         this.activeCertStudent.set(students[i]);
@@ -3837,22 +5197,31 @@ export class App implements OnInit, OnDestroy {
   }
 
   downloadCertificateFromResult(r: ExamResult) {
+    const rToken = String(r.tokenAkses || '').trim().toUpperCase();
+    const liveStudent = this.adminStudents().find(
+      s =>
+        (rToken && rToken !== '-' && String(s.tokenAkses || '').trim().toUpperCase() === rToken) ||
+        (s.namaAnak === r.namaAnak && (!r.noWa || s.noWa === r.noWa))
+    );
+    const liveStatus = this.getResultFinalTicketStatus(r);
     const pseudoStudent: Student = {
-      idSiswa: r.idHasil,
-      timestampDaftar: r.timestamp,
-      emailWali: '',
-      namaWali: r.namaWali || 'WALI',
-      noWa: r.noWa || '',
-      namaAnak: r.namaAnak,
-      namaSekolah: r.namaSekolah,
-      alamat: '',
-      kota: r.kota,
-      kategoriKelas: r.kategoriKelas,
+      idSiswa: liveStudent?.idSiswa || r.idHasil,
+      timestampDaftar: liveStudent?.timestampDaftar || r.timestamp,
+      emailWali: liveStudent?.emailWali || '',
+      namaWali: liveStudent?.namaWali || r.namaWali || 'WALI',
+      noWa: liveStudent?.noWa || r.noWa || '',
+      namaAnak: liveStudent?.namaAnak || r.namaAnak,
+      namaSekolah: liveStudent?.namaSekolah || r.namaSekolah,
+      alamat: liveStudent?.alamat || '',
+      kota: liveStudent?.kota || r.kota,
+      kategoriKelas: r.kategoriKelas || liveStudent?.kategoriKelas || 'KATEGORI B (SD/MI)',
       pilihanMapel: r.mataPelajaran,
-      tokenAkses: r.tokenAkses,
-      kuotaTerpakai: 2,
-      batasKuota: 2,
-      statusTiketFinal: 'AKTIF_LUNAS'
+      tokenAkses: liveStudent?.tokenAkses || r.tokenAkses,
+      kuotaTerpakai: liveStudent?.kuotaTerpakai ?? 2,
+      batasKuota: liveStudent?.batasKuota ?? 2,
+      statusTiketFinal: liveStatus,
+      predikatJuara: r.predikatJuara || liveStudent?.predikatJuara,
+      predikatJuaraAdmin: r.predikatJuaraAdmin || liveStudent?.predikatJuaraAdmin
     };
     if (r.jenisUjian?.toLowerCase().includes('final')) {
       this.openCertPreviewModal(pseudoStudent, r.jenisUjian);
@@ -3864,13 +5233,14 @@ export class App implements OnInit, OnDestroy {
   downloadOwnCertificateAsStudent() {
     const s = this.currentStudent();
     if (!s) return;
-    const isAdmin = this.activeScreen() === 'ADMIN';
-    const sudahLunas = this.isTicketFinalPaid(s);
-    if (!isAdmin && !sudahLunas) {
-      const msg = 'Maaf, Anda belum dapat mengunduh E-Sertifikat. Silakan selesaikan pembayaran/pelunasan Ticket Final terlebih dahulu.';
+    const guard = this.getCertDownloadGuard(s);
+    if (!guard.allowed) {
+      const msg = guard.message;
       this.portalAlert.set({ text: msg, isError: true });
       this.showToast(msg, true);
-      this.openFinalLocked(s.namaAnak, s.tokenAkses);
+      if (guard.reason === 'unpaid') {
+        this.openFinalLocked(s.namaAnak, s.tokenAkses, s.nisn);
+      }
       return;
     }
     this.downloadCertificateForStudent(s, s.jenisUjian || 'Babak Final');
@@ -4038,6 +5408,11 @@ export class App implements OnInit, OnDestroy {
     try {
       this.showToast('Memproses laporan resmi PDF berkualitas tinggi dengan 6 logo resmi...', false);
 
+      const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+        import('jspdf'),
+        import('jspdf-autotable'),
+      ]);
+
       // Create landscape A4 PDF: 297mm x 210mm
       const pdf = new jsPDF({
         orientation: 'landscape',
@@ -4050,19 +5425,19 @@ export class App implements OnInit, OnDestroy {
       const margin = 12;
       const contentWidth = pageWidth - (margin * 2);
 
-      // Load 6 Official Logos & Stempel LKP in parallel
+      // Load 6 Official Logos & Stempel LKP in parallel (prioritizing attached official Puspresnas logos)
       const [
+        logoKemendikdasmenPuspresnas,
+        logoPuspresnasSwoosh,
         logoAtma,
-        logoPuspresnas,
-        logoTutWuri,
         logoOsnLoaded,
         logoLkpLoaded,
         logoRumahPendidikan,
         stampLoaded
       ] = await Promise.all([
+        this.loadBase64Image('/assets/aistudio/image_c8be2c84_transparent.png'),
+        this.loadBase64Image('/assets/aistudio/image_b14374f8_transparent.png'),
         this.loadBase64Image('/assets/aistudio/ATMA_-_BIRU_KUNING_NO_BACKGROUND_28b88032.png'),
-        this.loadBase64Image('/assets/aistudio/image_2348a868.png'),
-        this.loadBase64Image('/assets/aistudio/images_557237bb.png'),
         this.loadBase64Image('/assets/aistudio/LOGO_OSN_2_transparent.png'),
         this.loadBase64Image('/assets/aistudio/LKP_logo_transparent_v3_548fda2d.png'),
         this.loadBase64Image('/assets/aistudio/rumah-pendidikan_4654675c.png'),
@@ -4077,33 +5452,33 @@ export class App implements OnInit, OnDestroy {
       // 6 Slots across contentWidth = 273mm (slotWidth = 45.5mm)
       const slotW = contentWidth / 6;
 
-      // Slot 1: ATMA
-      if (logoAtma) {
+      // Slot 1: KEMENDIKDASMEN PUSAT PRESTASI NASIONAL (Prioritas #1)
+      if (logoKemendikdasmenPuspresnas) {
         try {
           const c1 = margin + (0.5 * slotW);
-          pdf.addImage(logoAtma, 'PNG', c1 - 11, 6.5, 22, 11);
+          pdf.addImage(logoKemendikdasmenPuspresnas, 'PNG', c1 - 19, 8.25, 38, 7.5);
         } catch (e) {
-          console.debug('Logo ATMA embed skipped', e);
+          console.debug('Logo Kemendikdasmen Puspresnas embed skipped', e);
         }
       }
 
-      // Slot 2: PUSPRESNAS
-      if (logoPuspresnas) {
+      // Slot 2: PUSPRESNAS PUSAT PRESTASI NASIONAL (Prioritas #2)
+      if (logoPuspresnasSwoosh) {
         try {
           const c2 = margin + (1.5 * slotW);
-          pdf.addImage(logoPuspresnas, 'PNG', c2 - 14, 7.5, 28, 9);
+          pdf.addImage(logoPuspresnasSwoosh, 'PNG', c2 - 15, 7.5, 30, 9.0);
         } catch (e) {
           console.debug('Logo Puspresnas embed skipped', e);
         }
       }
 
-      // Slot 3: TUT WURI HANDAYANI
-      if (logoTutWuri) {
+      // Slot 3: ATMA
+      if (logoAtma) {
         try {
           const c3 = margin + (2.5 * slotW);
-          pdf.addImage(logoTutWuri, 'PNG', c3 - 5.5, 6.5, 11, 11);
+          pdf.addImage(logoAtma, 'PNG', c3 - 5.5, 6.5, 11, 11);
         } catch (e) {
-          console.debug('Logo Tut Wuri embed skipped', e);
+          console.debug('Logo ATMA embed skipped', e);
         }
       }
 
@@ -4121,7 +5496,7 @@ export class App implements OnInit, OnDestroy {
       if (logoLkp) {
         try {
           const c5 = margin + (4.5 * slotW);
-          pdf.addImage(logoLkp, 'PNG', c5 - 5.5, 6.5, 11, 11);
+          pdf.addImage(logoLkp, 'PNG', c5 - 4.125, 6.5, 8.25, 11);
         } catch (e) {
           console.debug('Logo LKP embed skipped', e);
         }
@@ -4131,7 +5506,7 @@ export class App implements OnInit, OnDestroy {
       if (logoRumahPendidikan) {
         try {
           const c6 = margin + (5.5 * slotW);
-          pdf.addImage(logoRumahPendidikan, 'PNG', c6 - 14, 7.5, 28, 9);
+          pdf.addImage(logoRumahPendidikan, 'PNG', c6 - 14, 7.9, 28, 8.2);
         } catch (e) {
           console.debug('Logo Rumah Pendidikan embed skipped', e);
         }
@@ -4389,7 +5764,8 @@ export class App implements OnInit, OnDestroy {
     }
   }
 
-  exportExcelReport() {
+  async exportExcelReport() {
+    const XLSX = await import('xlsx');
     const rows = this.buildExportRows();
     const aoa = [
       ['LEMBAGA KURSUS DAN PELATIHAN (LKP) PRESTASI NUSANTARA'],
@@ -4420,29 +5796,112 @@ export class App implements OnInit, OnDestroy {
     this.showToast(`Berhasil mengekspor ${rows.length} hasil ujian ke Excel!`, false);
   }
 
+  fictitiousCounts = computed(() => {
+    const students = this.adminStudents();
+    const results = this.adminResults();
+    const fictitiousTokens = new Set<string>();
+    let studentCount = 0;
+
+    for (const s of students) {
+      const isFic =
+        s.isFictitious === true ||
+        String(s.idSiswa || '').trim().toUpperCase().startsWith('SISWA-');
+      if (isFic) {
+        studentCount++;
+        const tok = String(s.tokenAkses || '').trim().toUpperCase();
+        if (tok) fictitiousTokens.add(tok);
+      }
+    }
+
+    let resultCount = 0;
+    for (const r of results) {
+      const tok = String(r.tokenAkses || '').trim().toUpperCase();
+      if (r.isFictitious === true || (tok && fictitiousTokens.has(tok))) {
+        resultCount++;
+      }
+    }
+
+    return {
+      students: studentCount,
+      results: resultCount,
+      realStudents: Math.max(0, students.length - studentCount),
+      realResults: Math.max(0, results.length - resultCount),
+    };
+  });
+
   insertFictitiousResults(count: number) {
-    this.showToast(`Memasukkan ${count} data fiktif peserta ke database...`, false);
+    this.showToast(`Memasukkan ${count} data fiktif unik peserta ke database...`, false);
+    this.beginAdminMutation();
     this.cbtService.seedFictitiousResults(count).subscribe({
       next: (res: any) => {
         if (res.status === 'success') {
-          this.showToast(res.message || `Berhasil menambahkan ${count} data fiktif!`, false);
-          this.loadAdminData();
+          this.showToast(res.message || `Berhasil menambahkan ${count} data fiktif unik!`, false);
+          this.endAdminMutation(true);
         } else {
           this.showToast(res.message || 'Gagal menambahkan data fiktif peserta.', true);
+          this.endAdminMutation(false);
         }
       },
       error: (err: any) => {
         this.showToast('Gagal memproses data fiktif: ' + (err?.error?.message || err.message), true);
+        this.endAdminMutation(false);
       }
     });
   }
 
-  exportStudentsExcel() {
+  confirmDeleteFictitiousOnly() {
+    const counts = this.fictitiousCounts();
+    if (counts.students === 0 && counts.results === 0) {
+      this.showToast('Tidak ada data fiktif di database. Seluruh data peserta asli tetap aman.', false);
+      return;
+    }
+    this.deleteConfirmModal.set({
+      title: 'Hapus Semua Data Fiktif',
+      subtitle: 'Menghapus semua data peserta & hasil ujian fiktif tanpa menyentuh data asli',
+      badge: `${counts.students} DATA FIKTIF`,
+      itemDetails: [
+        { label: 'Peserta Fiktif Dihapus', value: `${counts.students} peserta fiktif` },
+        { label: 'Hasil Ujian Fiktif Dihapus', value: `${counts.results} riwayat hasil fiktif` },
+        { label: 'Data Asli Dipertahankan', value: `${counts.realStudents} peserta asli & ${counts.realResults} hasil asli tetap aman` }
+      ],
+      warningNote: 'Hanya data hasil generate fiktif yang akan dihapus. Data peserta terdaftar, perwakilan sekolah, dan hasil ujian asli TIDAK akan terhapus.',
+      confirmButtonText: `Ya, Hapus Semua (${counts.students} Data Fiktif)`,
+      onConfirm: () => this.executeDeleteFictitiousOnly()
+    });
+  }
+
+  executeDeleteFictitiousOnly() {
+    this.deleteConfirmModal.set(null);
+    this.showToast('Menghapus seluruh data fiktif dari database (data asli dipertahankan)...', false);
+    this.beginAdminMutation();
+    this.cbtService.deleteFictitiousData().subscribe({
+      next: (res: any) => {
+        if (res.status === 'success') {
+          this.selectedStudentIds.set([]);
+          this.selectedStudentRows.set([]);
+          this.selectedStudentTokens.set([]);
+          this.selectedResultIds.set([]);
+          this.showToast(res.message || 'Data fiktif berhasil dihapus tanpa menyentuh data asli!', false);
+          this.endAdminMutation(true);
+        } else {
+          this.showToast(res.message || 'Gagal menghapus data fiktif.', true);
+          this.endAdminMutation(false);
+        }
+      },
+      error: (err: any) => {
+        this.showToast('Gagal menghapus data fiktif: ' + (err?.error?.message || err.message), true);
+        this.endAdminMutation(true);
+      }
+    });
+  }
+
+  async exportStudentsExcel() {
     const students = this.filteredStudentsList();
     if (!students || students.length === 0) {
       this.showToast('Tidak ada data peserta untuk di-export ke Excel!', true);
       return;
     }
+    const XLSX = await import('xlsx');
     const aoa = [
       ['LEMBAGA KURSUS DAN PELATIHAN (LKP) PRESTASI NUSANTARA'],
       ['PANITIA PUSAT OLIMPIADE SISWA NASIONAL (OSN) 2026'],
@@ -4502,6 +5961,10 @@ export class App implements OnInit, OnDestroy {
 
     try {
       this.showToast('Memproses file PDF data peserta dengan 6 logo resmi...', false);
+      const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
+        import('jspdf'),
+        import('jspdf-autotable'),
+      ]);
       const pdf = new jsPDF({
         orientation: 'landscape',
         unit: 'mm',
@@ -4513,19 +5976,19 @@ export class App implements OnInit, OnDestroy {
       const margin = 12;
       const contentWidth = pageWidth - (margin * 2);
 
-      // Load 6 Official Logos & Stempel LKP in parallel
+      // Load 6 Official Logos & Stempel LKP in parallel (prioritizing attached official Puspresnas logos)
       const [
+        logoKemendikdasmenPuspresnas,
+        logoPuspresnasSwoosh,
         logoAtma,
-        logoPuspresnas,
-        logoTutWuri,
         logoOsnLoaded,
         logoLkpLoaded,
         logoRumahPendidikan,
         stampLoaded
       ] = await Promise.all([
+        this.loadBase64Image('/assets/aistudio/image_c8be2c84_transparent.png'),
+        this.loadBase64Image('/assets/aistudio/image_b14374f8_transparent.png'),
         this.loadBase64Image('/assets/aistudio/ATMA_-_BIRU_KUNING_NO_BACKGROUND_28b88032.png'),
-        this.loadBase64Image('/assets/aistudio/image_2348a868.png'),
-        this.loadBase64Image('/assets/aistudio/images_557237bb.png'),
         this.loadBase64Image('/assets/aistudio/LOGO_OSN_2_transparent.png'),
         this.loadBase64Image('/assets/aistudio/LKP_logo_transparent_v3_548fda2d.png'),
         this.loadBase64Image('/assets/aistudio/rumah-pendidikan_4654675c.png'),
@@ -4539,28 +6002,28 @@ export class App implements OnInit, OnDestroy {
       // Draw 6 Official Logos Horizontally & Proportionally Across Kop Dokumen Header
       const slotW = contentWidth / 6;
 
-      if (logoAtma) {
+      if (logoKemendikdasmenPuspresnas) {
         try {
           const c1 = margin + (0.5 * slotW);
-          pdf.addImage(logoAtma, 'PNG', c1 - 11, 6.5, 22, 11);
+          pdf.addImage(logoKemendikdasmenPuspresnas, 'PNG', c1 - 19, 8.25, 38, 7.5);
         } catch (e) {
-          console.debug('Logo ATMA embed skipped', e);
+          console.debug('Logo Kemendikdasmen Puspresnas embed skipped', e);
         }
       }
-      if (logoPuspresnas) {
+      if (logoPuspresnasSwoosh) {
         try {
           const c2 = margin + (1.5 * slotW);
-          pdf.addImage(logoPuspresnas, 'PNG', c2 - 14, 7.5, 28, 9);
+          pdf.addImage(logoPuspresnasSwoosh, 'PNG', c2 - 15, 7.5, 30, 9.0);
         } catch (e) {
           console.debug('Logo Puspresnas embed skipped', e);
         }
       }
-      if (logoTutWuri) {
+      if (logoAtma) {
         try {
           const c3 = margin + (2.5 * slotW);
-          pdf.addImage(logoTutWuri, 'PNG', c3 - 5.5, 6.5, 11, 11);
+          pdf.addImage(logoAtma, 'PNG', c3 - 5.5, 6.5, 11, 11);
         } catch (e) {
-          console.debug('Logo Tut Wuri embed skipped', e);
+          console.debug('Logo ATMA embed skipped', e);
         }
       }
       if (logoOsn) {
@@ -4574,7 +6037,7 @@ export class App implements OnInit, OnDestroy {
       if (logoLkp) {
         try {
           const c5 = margin + (4.5 * slotW);
-          pdf.addImage(logoLkp, 'PNG', c5 - 5.5, 6.5, 11, 11);
+          pdf.addImage(logoLkp, 'PNG', c5 - 4.125, 6.5, 8.25, 11);
         } catch (e) {
           console.debug('Logo LKP embed skipped', e);
         }
@@ -4582,7 +6045,7 @@ export class App implements OnInit, OnDestroy {
       if (logoRumahPendidikan) {
         try {
           const c6 = margin + (5.5 * slotW);
-          pdf.addImage(logoRumahPendidikan, 'PNG', c6 - 14, 7.5, 28, 9);
+          pdf.addImage(logoRumahPendidikan, 'PNG', c6 - 14, 7.9, 28, 8.2);
         } catch (e) {
           console.debug('Logo Rumah Pendidikan embed skipped', e);
         }
@@ -4818,6 +6281,10 @@ export class App implements OnInit, OnDestroy {
     const el = document.getElementById('printableReceiptArea');
     if (!el) return;
     try {
+      const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([
+        import('html2canvas-pro'),
+        import('jspdf'),
+      ]);
       const canvas = await html2canvas(el, {
         scale: 2,
         useCORS: true,
@@ -4855,6 +6322,10 @@ export class App implements OnInit, OnDestroy {
     const el = document.getElementById('batchCardsPrintArea');
     if (!el) return;
     try {
+      const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([
+        import('html2canvas-pro'),
+        import('jspdf'),
+      ]);
       const canvas = await html2canvas(el, {
         scale: 2,
         useCORS: true,
@@ -4894,4 +6365,740 @@ export class App implements OnInit, OnDestroy {
     const rem = s % 60;
     return `${m}m ${rem}d`;
   }
+
+  // -------------------------------------------------------------
+  // Export All Contact Number (.TXT) Modal & Actions
+  // -------------------------------------------------------------
+  openContactExportModal() {
+    const activeStage = this.studentFilterExamStage();
+    this.contactExportStage.set(activeStage);
+    this.showContactExportModal.set(true);
+  }
+
+  closeContactExportModal() {
+    this.showContactExportModal.set(false);
+  }
+
+  downloadContactsTxt() {
+    const out = this.contactExportPreview();
+    if (!out.txtContent) {
+      this.showToast('Tidak ada nomor kontak valid pada filter babak yang dipilih.', true);
+      return;
+    }
+    const safeSlug = String(out.stageFilter || 'ALL').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    const fileName = `Kontak_WA_Peserta_OSN_${safeSlug}_${new Date().toISOString().slice(0, 10)}.txt`;
+    const blob = new Blob([out.txtContent], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.click();
+    URL.revokeObjectURL(url);
+    this.showToast(`Berhasil mengunduh ${out.uniquePhoneCount} nomor kontak (.TXT)!`, false);
+  }
+
+  copyContactsTxt() {
+    const out = this.contactExportPreview();
+    if (!out.txtContent) {
+      this.showToast('Tidak ada nomor kontak untuk disalin.', true);
+      return;
+    }
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(out.txtContent);
+    }
+    this.showToast(`${out.uniquePhoneCount} nomor kontak berhasil disalin ke clipboard!`, false);
+  }
+
+  // -------------------------------------------------------------
+  // Exclusive Closing Bonus Access Verification & Modal
+  // -------------------------------------------------------------
+  openClosingBonusModal() {
+    const cur = this.currentStudent();
+    const loginVal = this.studentLoginForm.value;
+    if (cur) {
+      this.closingBonusCheckForm.patchValue({
+        nama: cur.namaAnak || '',
+        noWa: cur.noWa || '',
+      });
+      if (cur.statusTiketFinal === 'AKTIF_LUNAS' && this.currentClosingBonuses().length > 0) {
+        this.closingBonusVerifiedStudent.set(cur);
+        this.closingBonusStudentName.set(cur.namaAnak);
+        this.closingBonusStatusState.set('unlocked');
+        this.closingBonusMessage.set(
+          `Akses Bonus Eksklusif Closing terbuka untuk ${cur.namaAnak} (Status: AKTIF_LUNAS).`
+        );
+      } else {
+        this.closingBonusVerifiedStudent.set(null);
+        this.closingBonusStatusState.set('idle');
+        this.closingBonusMessage.set('');
+      }
+    } else if (loginVal.nama || loginVal.noWa) {
+      this.closingBonusCheckForm.patchValue({
+        nama: String(loginVal.nama || ''),
+        noWa: String(loginVal.noWa || ''),
+      });
+      this.closingBonusVerifiedStudent.set(null);
+      this.closingBonusStatusState.set('idle');
+      this.closingBonusMessage.set('');
+    } else {
+      this.closingBonusVerifiedStudent.set(null);
+      this.closingBonusStatusState.set('idle');
+      this.closingBonusMessage.set('');
+    }
+    this.showClosingBonusModal.set(true);
+  }
+
+  closeClosingBonusModal() {
+    this.showClosingBonusModal.set(false);
+  }
+
+  verifyClosingBonusAccess() {
+    if (this.closingBonusCheckForm.invalid) {
+      this.closingBonusStatusState.set('error');
+      this.closingBonusMessage.set('Mohon lengkapi Nama Lengkap Anak dan Nomor WhatsApp Terdaftar terlebih dahulu.');
+      return;
+    }
+    const nama = String(this.closingBonusCheckForm.value.nama || '').trim().toUpperCase();
+    const noWa = String(this.closingBonusCheckForm.value.noWa || '').trim();
+
+    this.closingBonusStatusState.set('checking');
+    this.closingBonusMessage.set('');
+
+    this.cbtService.checkStudentFinalStatus({ nama, noWa }).subscribe({
+      next: res => {
+        if (res.status === 'success' && res.isLunas) {
+          const bonuses: ClosingBonusItem[] = Array.isArray(res.closingBonuses) ? res.closingBonuses : [];
+          this.currentClosingBonuses.set(bonuses);
+          this.closingBonusVerifiedStudent.set(res.student || null);
+          this.closingBonusStudentName.set(res.namaAnak || nama);
+          this.closingBonusStatusState.set('unlocked');
+          this.closingBonusMessage.set(
+            `Selamat! Peserta ${res.namaAnak || nama} terverifikasi Closing (AKTIF / LUNAS). Kedua bonus eksklusif & Dokumen Puspresnas telah terbuka.`
+          );
+          if (this.currentStudent() && res.student && this.currentStudent()!.tokenAkses === res.student.tokenAkses) {
+            this.currentStudent.set({
+              ...this.currentStudent()!,
+              statusTiketFinal: 'AKTIF_LUNAS',
+              closingBonuses: bonuses,
+            });
+          }
+        } else if (res.status === 'success') {
+          this.currentClosingBonuses.set([]);
+          this.closingBonusVerifiedStudent.set(null);
+          this.closingBonusStudentName.set(res.namaAnak || nama);
+          this.closingBonusStatusState.set('locked');
+          this.closingBonusMessage.set(
+            `Peserta ${res.namaAnak || nama} tercatat dengan status Tiket Final TERKUNCI (belum closing). Selesaikan aktivasi Tiket Final (IDR 99.000) untuk membuka akses kedua bonus ini.`
+          );
+        } else {
+          this.currentClosingBonuses.set([]);
+          this.closingBonusVerifiedStudent.set(null);
+          this.closingBonusStatusState.set('error');
+          this.closingBonusMessage.set(res.message || 'Data peserta tidak ditemukan di database.');
+        }
+      },
+      error: err => {
+        this.closingBonusVerifiedStudent.set(null);
+        this.closingBonusStatusState.set('error');
+        this.closingBonusMessage.set('Gagal memverifikasi status closing: ' + (err?.error?.message || err.message));
+      },
+    });
+  }
+
+  // -------------------------------------------------------------
+  // Strict Closed-Only: Dokumen Puspresnas Preview-Only (Rp 199.000) & WA Form
+  // -------------------------------------------------------------
+  openPuspresnasDocsModal(
+    student: Student | null | undefined,
+    initialPreviewDocType?: PuspresnasPreviewDocType
+  ) {
+    if (!student || !this.isTicketFinalPaid(student)) {
+      return;
+    }
+    const targetDocType: PuspresnasPreviewDocType = initialPreviewDocType || 'surat_keterangan';
+    const subjects = this.getStudentSubjects(student);
+    const paidSubjects = this.getStudentPaidSubjects(student);
+    const initialMapel =
+      (this.activeScreen() === 'ADMIN' ? subjects[0] : paidSubjects[0] || subjects[0]) || 'Matematika';
+
+    this.puspresnasDocsStudent.set(student);
+    this.activePuspresnasDocType.set(targetDocType);
+    this.activePuspresnasMapel.set(initialMapel);
+    this.puspresnasDocsError.set('');
+    this.puspresnasNisnError.set('');
+    this.puspresnasScreenshotShielded.set(false);
+    this.puspresnasScreenshotReason.set('');
+    this.puspresnasDocPreview.set(null);
+    this.isLoadingPuspresnasPreview.set(null);
+    this.puspresnasPreviewPageIndex.set(0);
+    this.puspresnasPreviewViewMode.set('single');
+    this.puspresnasPreviewZoom.set('comfortable');
+    this.puspresnasSidebarTab.set('info');
+    this.puspresnasClosingForm.patchValue({
+      namaAnak: student.namaAnak || '',
+      nisn: student.nisn || '',
+      namaSekolah: student.namaSekolah || '',
+      kategoriKelas: student.kategoriKelas || '',
+      mataPelajaran: initialMapel,
+      tokenAkses: student.tokenAkses || '',
+      noWa: student.noWa || '',
+      paketDokumen: PUSPRESNAS_DOCS_CLOSING_META.packages[0],
+      catatan: '',
+    });
+    if (typeof document !== 'undefined' && this.activeScreen() !== 'ADMIN') {
+      document.body.classList.add('PuspresnasPreviewProtected');
+    }
+    this.showPuspresnasDocsModal.set(true);
+    this.loadPuspresnasDocPreview(targetDocType, student, false, initialMapel);
+  }
+
+  selectPuspresnasMapel(mapel: string) {
+    const clean = String(mapel || '').trim();
+    if (!clean) return;
+    this.activePuspresnasMapel.set(clean);
+    this.puspresnasClosingForm.patchValue({ mataPelajaran: clean });
+    const stu = this.puspresnasDocsStudent();
+    if (stu) {
+      this.loadPuspresnasDocPreview(this.activePuspresnasDocType(), stu, false, clean);
+    }
+  }
+
+  closePuspresnasDocsModal() {
+    this.puspresnasPreviewRequestSeq++;
+    this.showPuspresnasDocsModal.set(false);
+    this.puspresnasDocsError.set('');
+    this.puspresnasNisnError.set('');
+    this.puspresnasScreenshotShielded.set(false);
+    this.puspresnasScreenshotReason.set('');
+    this.puspresnasDocPreview.set(null);
+    this.isLoadingPuspresnasPreview.set(null);
+    this.puspresnasPreviewPageIndex.set(0);
+    if (typeof document !== 'undefined') {
+      document.body.classList.remove('PuspresnasPreviewProtected');
+    }
+  }
+
+  closePuspresnasPreviewPane() {
+    this.puspresnasDocPreview.set(null);
+  }
+
+  setPuspresnasPreviewPage(index: number) {
+    const count = this.puspresnasDocPreview()?.pageCount || 0;
+    this.puspresnasPreviewPageIndex.set(clampPreviewPageIndex(index, count));
+  }
+
+  stepPuspresnasPreviewPage(delta: number) {
+    const count = this.puspresnasDocPreview()?.pageCount || 0;
+    this.puspresnasPreviewPageIndex.set(
+      stepPreviewPageIndex(this.puspresnasPreviewPageIndex(), delta, count)
+    );
+  }
+
+  setPuspresnasPreviewViewMode(mode: PuspresnasPreviewViewMode) {
+    this.puspresnasPreviewViewMode.set(mode);
+  }
+
+  setPuspresnasPreviewZoom(zoom: PuspresnasPreviewZoomMode) {
+    this.puspresnasPreviewZoom.set(zoom);
+  }
+
+  setPuspresnasSidebarTab(tab: PuspresnasSidebarTab) {
+    this.puspresnasSidebarTab.set(tab);
+  }
+
+  private normalizeWaNumberForSend(raw: string): string {
+    const digits = String(raw || '').replace(/\D/g, '');
+    if (!digits) return '6281234567890';
+    if (digits.startsWith('0')) return `62${digits.slice(1)}`;
+    if (digits.startsWith('8')) return `62${digits}`;
+    return digits;
+  }
+
+  getPuspresnasClosingWaUrl(): string {
+    const v = this.puspresnasClosingForm.value;
+    const stu = this.puspresnasDocsStudent();
+    const phone = this.normalizeWaNumberForSend(this.systemConfig().WA_ADMIN_FINAL || '6281234567890');
+    const selectedMapel = String(
+      v.mataPelajaran || this.activePuspresnasMapel() || this.getStudentSubjects(stu)[0] || ''
+    ).trim();
+    const lines = [
+      'Halo Admin Pusat ATMA OSN 2026,',
+      `Saya ingin melakukan *Konfirmasi Closing Dokumen Puspresnas (${PUSPRESNAS_DOCS_CLOSING_META.priceFullLabel})* untuk peserta berikut:`,
+      '',
+      `- Nama Peserta  : ${String(v.namaAnak || stu?.namaAnak || '-').toUpperCase()}`,
+      `- NISN / ID     : ${String(v.nisn || stu?.nisn || stu?.idSiswa || '-').trim()}`,
+      `- Asal Sekolah  : ${v.namaSekolah || stu?.namaSekolah || '-'}`,
+      `- Kategori      : ${v.kategoriKelas || stu?.kategoriKelas || '-'}`,
+      ...(selectedMapel ? [`- Mata Pelajaran: ${selectedMapel}`] : []),
+      `- Kode Ref/Tok  : ${v.tokenAkses || stu?.tokenAkses || '-'}`,
+      `- No. WA Akun   : ${v.noWa || stu?.noWa || '-'}`,
+      `- Paket Pilihan : ${v.paketDokumen || PUSPRESNAS_DOCS_CLOSING_META.packages[0]}`,
+      `- Nominal Closing: ${PUSPRESNAS_DOCS_CLOSING_META.priceFullLabel}`,
+    ];
+    if (v.catatan && String(v.catatan).trim()) {
+      lines.push(`- Catatan       : ${String(v.catatan).trim()}`);
+    }
+    lines.push('', 'Mohon diproses dan dikirimkan panduan penyelesaian administrasinya. Terima kasih.');
+    return `https://api.whatsapp.com/send?phone=${encodeURIComponent(phone)}&text=${encodeURIComponent(lines.join('\n'))}`;
+  }
+
+  applyAndSyncPuspresnasNisn() {
+    const stu = this.puspresnasDocsStudent();
+    if (!stu || !this.isTicketFinalPaid(stu)) return;
+    const check = normalizeAndValidateNisn(this.puspresnasClosingForm.value.nisn);
+    if (!check.valid) {
+      this.puspresnasNisnError.set(check.error || 'NISN / Nomor Induk Siswa wajib diisi.');
+      this.showToast(check.error || 'NISN / Nomor Induk Siswa wajib diisi.', true);
+      return;
+    }
+    this.puspresnasNisnError.set('');
+    this.puspresnasClosingForm.patchValue({ nisn: check.normalized });
+    this.isSavingPuspresnasNisn.set(true);
+    this.cbtService
+      .updateStudentNisn({
+        idSiswa: stu.idSiswa,
+        tokenAkses: stu.tokenAkses,
+        namaAnak: stu.namaAnak,
+        noWa: stu.noWa,
+        nisn: check.normalized,
+      })
+      .subscribe({
+        next: res => {
+          this.isSavingPuspresnasNisn.set(false);
+          const savedNisn = res.nisn || check.normalized;
+          this.syncLocalStudentNisn(savedNisn, stu);
+          this.puspresnasPreviewCache.clear();
+          this.showToast(`NISN (${savedNisn}) berhasil tercatat & tersinkron ke sistem.`, false);
+          this.loadPuspresnasDocPreview(this.activePuspresnasDocType(), { ...stu, nisn: savedNisn }, true);
+        },
+        error: err => {
+          this.isSavingPuspresnasNisn.set(false);
+          const msg = err?.error?.message || err?.message || 'Gagal menyimpan NISN peserta.';
+          this.puspresnasNisnError.set(msg);
+          this.showToast(msg, true);
+        },
+      });
+  }
+
+  submitPuspresnasClosingWa() {
+    const stu = this.puspresnasDocsStudent();
+    if (!stu || !this.isTicketFinalPaid(stu)) return;
+    const nisnCheck = normalizeAndValidateNisn(this.puspresnasClosingForm.value.nisn);
+    if (!nisnCheck.valid) {
+      this.puspresnasSidebarTab.set('closing');
+      this.puspresnasNisnError.set(nisnCheck.error || 'NISN / Nomor Induk Siswa wajib diisi sebelum closing.');
+      this.showToast(nisnCheck.error || 'NISN / Nomor Induk Siswa wajib diisi sebelum closing.', true);
+      return;
+    }
+    this.puspresnasNisnError.set('');
+    this.puspresnasClosingForm.patchValue({ nisn: nisnCheck.normalized });
+    if (this.puspresnasClosingForm.invalid) {
+      this.puspresnasSidebarTab.set('closing');
+      this.puspresnasDocsError.set('Mohon lengkapi seluruh kolom wajib pada Form Konfirmasi Closing Dokumen Puspresnas.');
+      return;
+    }
+    this.puspresnasDocsError.set('');
+    this.isSavingPuspresnasNisn.set(true);
+    this.cbtService
+      .updateStudentNisn({
+        idSiswa: stu.idSiswa,
+        tokenAkses: stu.tokenAkses,
+        namaAnak: stu.namaAnak,
+        noWa: stu.noWa,
+        nisn: nisnCheck.normalized,
+      })
+      .subscribe({
+        next: res => {
+          this.isSavingPuspresnasNisn.set(false);
+          const savedNisn = res.nisn || nisnCheck.normalized;
+          this.syncLocalStudentNisn(savedNisn, stu);
+          this.puspresnasClosingForm.patchValue({ nisn: savedNisn });
+          const waUrl = this.getPuspresnasClosingWaUrl();
+          if (typeof document !== 'undefined') {
+            const a = document.createElement('a');
+            a.href = waUrl;
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+            a.click();
+          }
+          this.showToast(`NISN (${savedNisn}) tercatat & tersinkron! Mengarahkan Konfirmasi Closing ke WhatsApp Admin...`, false);
+        },
+        error: err => {
+          this.isSavingPuspresnasNisn.set(false);
+          const msg = err?.error?.message || err?.message || 'Gagal mencatat NISN sebelum closing.';
+          this.puspresnasNisnError.set(msg);
+          this.showToast(msg, true);
+        },
+      });
+  }
+
+  // Admin-Only: Download Official Puspresnas PDF (Surat Keterangan & Laporan Analisis) per Participant per Subject
+  downloadAdminPuspresnasPdf(
+    student: Student | null | undefined,
+    docType: 'surat_keterangan' | 'laporan_analisis',
+    mataPelajaran?: string
+  ) {
+    if (this.activeScreen() !== 'ADMIN' || !student) {
+      this.showToast('Fitur unduhan PDF Dokumen Resmi Puspresnas hanya tersedia khusus untuk Admin.', true);
+      return;
+    }
+    const targetMapel =
+      String(mataPelajaran || '').trim() || this.getStudentSubjects(student)[0] || undefined;
+    const key = `${student.idSiswa || student.tokenAkses}:${docType}`;
+    if (this.downloadingAdminPuspresnasKey() === key) return;
+    this.downloadingAdminPuspresnasKey.set(key);
+    const label = docType === 'laporan_analisis' ? 'Laporan Analisis Hasil Siswa' : 'Surat Keterangan Resmi Puspresnas';
+    this.showToast(
+      `Menyiapkan unduhan PDF ${label}${targetMapel ? ` (${targetMapel})` : ''} untuk ${student.namaAnak}...`,
+      false
+    );
+
+    this.cbtService
+      .downloadAdminPuspresnasDoc({
+        docType,
+        idSiswa: student.idSiswa,
+        tokenAkses: student.tokenAkses,
+        namaAnak: student.namaAnak,
+        noWa: student.noWa,
+        nisn: student.nisn || undefined,
+        mataPelajaran: targetMapel,
+      })
+      .subscribe({
+        next: response => {
+          this.downloadingAdminPuspresnasKey.set(null);
+          const blob = response.body;
+          if (!blob || blob.size === 0) {
+            this.showToast(`File PDF ${label} kosong atau gagal dibuat.`, true);
+            return;
+          }
+          const disposition = response.headers.get('Content-Disposition') || '';
+          const match = disposition.match(/filename="?([^"]+)"?/i);
+          const fallbackSlug = String(student.namaAnak || 'Peserta').replace(/[^a-zA-Z0-9]+/g, '_');
+          const fileName =
+            match?.[1] ||
+            (docType === 'laporan_analisis'
+              ? `Laporan_Analisis_${fallbackSlug}_${student.tokenAkses || 'OSN'}.pdf`
+              : `Surat_Keterangan_Puspresnas_${fallbackSlug}_${student.tokenAkses || 'OSN'}.pdf`);
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = fileName;
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 5000);
+          this.showToast(`Berhasil mengunduh ${fileName}`, false);
+        },
+        error: err => {
+          this.downloadingAdminPuspresnasKey.set(null);
+          const msg =
+            err?.status === 401
+              ? 'Sesi admin belum terautentikasi untuk mengunduh PDF. Silakan login ulang sebagai Admin.'
+              : err?.error?.message || err?.message || `Gagal mengunduh PDF ${label}.`;
+          this.showToast(msg, true);
+        },
+      });
+  }
+
+  private puspresnasPreviewRequestSeq = 0;
+
+  loadPuspresnasDocPreview(
+    docType: PuspresnasPreviewDocType,
+    studentOverride?: Student | null,
+    forceReload = false,
+    mapelOverride?: string
+  ) {
+    const stu = studentOverride || this.puspresnasDocsStudent() || this.closingBonusVerifiedStudent() || this.currentStudent();
+    if (!stu || !this.isTicketFinalPaid(stu)) {
+      return;
+    }
+    const reqSeq = ++this.puspresnasPreviewRequestSeq;
+    this.activePuspresnasDocType.set(docType);
+    const resolvedMapel =
+      String(mapelOverride || this.activePuspresnasMapel() || this.getStudentSubjects(stu)[0] || '').trim();
+    if (resolvedMapel && this.activePuspresnasMapel() !== resolvedMapel) {
+      this.activePuspresnasMapel.set(resolvedMapel);
+    }
+    const formNisn =
+      this.showPuspresnasDocsModal() && this.puspresnasDocsStudent()?.tokenAkses === stu.tokenAkses
+        ? String(this.puspresnasClosingForm.value.nisn || '').trim()
+        : '';
+    const nisn = formNisn || stu.nisn || '';
+    const cacheKey = buildPuspresnasPreviewCacheKey({
+      docType,
+      tokenAkses: stu.tokenAkses,
+      idSiswa: stu.idSiswa,
+      nisn,
+      mataPelajaran: resolvedMapel || undefined,
+    });
+
+    if (!forceReload && this.puspresnasPreviewCache.has(cacheKey)) {
+      const cached = this.puspresnasPreviewCache.get(cacheKey)!;
+      this.isLoadingPuspresnasPreview.set(null);
+      this.puspresnasDocsError.set('');
+      this.puspresnasPreviewPageIndex.set(0);
+      this.puspresnasDocPreview.set(cached);
+      return;
+    }
+
+    this.isLoadingPuspresnasPreview.set(docType);
+    this.puspresnasDocsError.set('');
+
+    this.cbtService
+      .previewPuspresnasDocument({
+        docType,
+        idSiswa: stu.idSiswa,
+        tokenAkses: stu.tokenAkses,
+        namaAnak: stu.namaAnak,
+        noWa: stu.noWa,
+        nisn: nisn || undefined,
+        mataPelajaran: resolvedMapel || undefined,
+      })
+      .subscribe({
+        next: async res => {
+          try {
+            let pages = Array.isArray(res.pages) && res.pages.length > 0 ? res.pages : [];
+            if (pages.length === 0 && res.pdfBase64) {
+              pages = await renderPdfBase64ToPngDataUrls(res.pdfBase64, 2);
+            }
+            if (reqSeq !== this.puspresnasPreviewRequestSeq) {
+              return;
+            }
+            if (pages.length === 0) {
+              throw new Error('Halaman dokumen preview tidak berhasil dirender di browser.');
+            }
+            const payload = {
+              docType: res.docType,
+              title: res.title,
+              pageCount: pages.length,
+              pages,
+            };
+            this.puspresnasPreviewCache.set(cacheKey, payload);
+            this.isLoadingPuspresnasPreview.set(null);
+            this.puspresnasPreviewPageIndex.set(0);
+            this.puspresnasDocPreview.set(payload);
+          } catch (renderErr: any) {
+            if (reqSeq !== this.puspresnasPreviewRequestSeq) {
+              return;
+            }
+            this.isLoadingPuspresnasPreview.set(null);
+            const errMsg =
+              'Gagal merender preview dokumen Puspresnas: ' +
+              (renderErr?.message || 'Terjadi kesalahan saat menampilkan halaman.');
+            this.puspresnasDocsError.set(errMsg);
+            this.showToast(errMsg, true);
+          }
+        },
+        error: err => {
+          if (reqSeq !== this.puspresnasPreviewRequestSeq) {
+            return;
+          }
+          this.isLoadingPuspresnasPreview.set(null);
+          const serverMessage =
+            typeof err?.error?.message === 'string' && err.error.message.trim()
+              ? err.error.message.trim()
+              : err?.message || 'Terjadi kesalahan server.';
+          const errMsg =
+            err?.status === 403
+              ? 'Akses ditolak: Dokumen Puspresnas hanya tersedia untuk peserta berstatus Closing (AKTIF_LUNAS).'
+              : 'Gagal memuat preview dokumen Puspresnas: ' + serverMessage;
+          this.puspresnasDocsError.set(errMsg);
+          this.showToast(errMsg, true);
+        },
+      });
+  }
+
+  // -------------------------------------------------------------
+  // Privacy Policy Modal (UU PDP)
+  // -------------------------------------------------------------
+  openPrivacyPolicyModal() {
+    this.showPrivacyPolicyModal.set(true);
+  }
+
+  closePrivacyPolicyModal() {
+    this.showPrivacyPolicyModal.set(false);
+  }
+
+  // -------------------------------------------------------------
+  // Admin Sub-Tab 6: Knowledge Base WA CS AI (PDF)
+  // -------------------------------------------------------------
+  loadKnowledgeBaseMeta() {
+    this.isLoadingKnowledgeMeta.set(true);
+    this.knowledgeMetaError.set('');
+    this.cbtService.getWaCsAiKnowledgeMeta().subscribe({
+      next: res => {
+        this.isLoadingKnowledgeMeta.set(false);
+        this.knowledgeBaseDocs.set(Array.isArray(res?.documents) ? res.documents : []);
+        this.knowledgeBaseSyncedConfig.set(res?.syncedConfig || null);
+      },
+      error: err => {
+        this.isLoadingKnowledgeMeta.set(false);
+        this.knowledgeMetaError.set(
+          err?.error?.message || err?.message || 'Gagal memuat daftar dokumen Knowledge Base WA CS AI.'
+        );
+      },
+    });
+  }
+
+  getKnowledgeDocCardTitle(docId: KnowledgeBaseDocId): string {
+    const titles: Record<KnowledgeBaseDocId, string> = {
+      'pendaftaran-final':
+        'Dokumen 1: Pendaftaran, Tiket Final (Rp 99.000/siswa/mapel) & Kuota 2x/mapel',
+      'pembayaran-exclusive-puspresnas':
+        'Dokumen 2: Pembayaran Exclusive Puspresnas (Rp 199.000/siswa/mapel)',
+      'panduan-cek-lolos-juara':
+        'Dokumen 3: Panduan Cek Peserta Lolos Penyisihan & Data Juara + WA CS AI',
+      'panduan-pendaftaran-login-cbt-anticheat':
+        'Dokumen 4: Pendaftaran Baru, Login CBT, Anti-Cheat & 14 Troubleshooting Teknis',
+      'kemitraan-sekolah-esertifikat-bonus-privasi':
+        'Dokumen 5: Perwakilan Sekolah, E-Sertifikat 3 Babak, Klaim Bonus & UU PDP',
+    };
+    return titles[docId];
+  }
+
+  getKnowledgePreviewFallbackTitle(docId: KnowledgeBaseDocId): string {
+    const titles: Record<KnowledgeBaseDocId, string> = {
+      'pendaftaran-final': 'Modul 01: Pendaftaran & Tiket Final',
+      'pembayaran-exclusive-puspresnas': 'Modul 02: Pembayaran Exclusive Puspresnas',
+      'panduan-cek-lolos-juara': 'Modul 03: Panduan Cek Lolos Penyisihan & Data Juara',
+      'panduan-pendaftaran-login-cbt-anticheat': 'Modul 04: Teknis CBT, Anti-Cheat & Troubleshooting',
+      'kemitraan-sekolah-esertifikat-bonus-privasi':
+        'Modul 05: Perwakilan Sekolah, E-Sertifikat, Bonus & UU PDP',
+    };
+    return titles[docId];
+  }
+
+  downloadKnowledgeBasePdf(docId: KnowledgeBaseDocId) {
+    if (this.downloadingKnowledgeDocId()) return;
+    this.downloadingKnowledgeDocId.set(docId);
+    const fallbackNames: Record<KnowledgeBaseDocId, string> = {
+      'pendaftaran-final': 'Knowledge_Base_WA_CS_AI_Pendaftaran_Final_OSN_2026.pdf',
+      'pembayaran-exclusive-puspresnas':
+        'Knowledge_Base_WA_CS_AI_Pembayaran_Exclusive_Puspresnas_OSN_2026.pdf',
+      'panduan-cek-lolos-juara':
+        'Knowledge_Base_WA_CS_AI_Panduan_Cek_Lolos_Penyisihan_Juara_OSN_2026.pdf',
+      'panduan-pendaftaran-login-cbt-anticheat':
+        'Knowledge_Base_WA_CS_AI_Pendaftaran_Login_CBT_AntiCheat_Troubleshooting_OSN_2026.pdf',
+      'kemitraan-sekolah-esertifikat-bonus-privasi':
+        'Knowledge_Base_WA_CS_AI_Perwakilan_Sekolah_ESertifikat_Bonus_UUPDP_OSN_2026.pdf',
+    };
+    const fallbackName = fallbackNames[docId];
+
+    this.cbtService.downloadWaCsAiKnowledgePdf(docId).subscribe({
+      next: resp => {
+        this.downloadingKnowledgeDocId.set(null);
+        const blob = resp.body;
+        if (!blob || blob.size === 0) {
+          this.showToast('Gagal mengunduh PDF: dokumen kosong.', true);
+          return;
+        }
+        const disp = resp.headers.get('content-disposition') || '';
+        const match = disp.match(/filename="?([^"]+)"?/i);
+        const fileName = match?.[1] || fallbackName;
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = fileName;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        this.showToast(`Dokumen ${fileName} berhasil diunduh!`, false);
+      },
+      error: err => {
+        this.downloadingKnowledgeDocId.set(null);
+        this.showToast(
+          'Gagal mengunduh PDF Knowledge Base: ' + (err?.error?.message || err?.message || 'Terjadi kesalahan server.'),
+          true
+        );
+      },
+    });
+  }
+
+  openKnowledgeBasePreview(docId: KnowledgeBaseDocId) {
+    this.activeKnowledgePreviewId.set(docId);
+    this.showKnowledgePreviewModal.set(true);
+    this.knowledgePreviewError.set('');
+    this.knowledgePreviewPageIndex.set(0);
+    this.knowledgePreviewViewMode.set('single');
+    this.fetchKnowledgeBasePreview(docId);
+  }
+
+  closeKnowledgeBasePreview() {
+    this.showKnowledgePreviewModal.set(false);
+    this.isLoadingKnowledgePreview.set(false);
+    this.knowledgePreviewRequestSeq++;
+  }
+
+  switchKnowledgePreviewDoc(docId: KnowledgeBaseDocId) {
+    if (this.activeKnowledgePreviewId() === docId && this.knowledgePreviewData()?.docId === docId) {
+      return;
+    }
+    this.activeKnowledgePreviewId.set(docId);
+    this.knowledgePreviewPageIndex.set(0);
+    this.fetchKnowledgeBasePreview(docId);
+  }
+
+  setKnowledgePreviewPage(idx: number) {
+    const count = this.knowledgePreviewData()?.pageCount || 0;
+    this.knowledgePreviewPageIndex.set(clampPreviewPageIndex(idx, count));
+  }
+
+  stepKnowledgePreviewPage(delta: number) {
+    const count = this.knowledgePreviewData()?.pageCount || 0;
+    this.knowledgePreviewPageIndex.set(
+      stepPreviewPageIndex(this.knowledgePreviewPageIndex(), delta, count)
+    );
+  }
+
+  setKnowledgePreviewViewMode(mode: 'single' | 'all') {
+    this.knowledgePreviewViewMode.set(mode);
+  }
+
+  private fetchKnowledgeBasePreview(docId: KnowledgeBaseDocId) {
+    const seq = ++this.knowledgePreviewRequestSeq;
+    this.isLoadingKnowledgePreview.set(true);
+    this.knowledgePreviewError.set('');
+    this.knowledgePreviewData.set(null);
+
+    this.cbtService.previewWaCsAiKnowledgePdf(docId).subscribe({
+      next: async res => {
+        if (seq !== this.knowledgePreviewRequestSeq) return;
+        try {
+          const pages =
+            Array.isArray(res.pages) && res.pages.length > 0
+              ? res.pages
+              : res.pdfBase64
+                ? await renderPdfBase64ToPngDataUrls(res.pdfBase64, 1.35)
+                : [];
+          if (seq !== this.knowledgePreviewRequestSeq) return;
+          if (!pages.length) {
+            throw new Error('Halaman PDF tidak dapat dirender.');
+          }
+          this.knowledgePreviewData.set({
+            docId: res.docId,
+            docCode: res.docCode,
+            title: res.title,
+            fileName: res.fileName,
+            pageCount: pages.length,
+            pages,
+          });
+          this.knowledgePreviewPageIndex.set(0);
+          this.isLoadingKnowledgePreview.set(false);
+        } catch (renderErr: any) {
+          if (seq !== this.knowledgePreviewRequestSeq) return;
+          this.isLoadingKnowledgePreview.set(false);
+          this.knowledgePreviewError.set(
+            'Gagal merender preview PDF: ' + (renderErr?.message || 'Kesalahan render browser.')
+          );
+        }
+      },
+      error: err => {
+        if (seq !== this.knowledgePreviewRequestSeq) return;
+        this.isLoadingKnowledgePreview.set(false);
+        this.knowledgePreviewError.set(
+          err?.error?.message || err?.message || 'Gagal memuat preview dokumen PDF Knowledge Base.'
+        );
+      },
+    });
+  }
 }
+
