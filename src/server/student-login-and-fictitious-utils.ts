@@ -53,6 +53,8 @@ export function buildFictitiousOutcomePlan(targetCount: number): boolean[] {
 export interface FictitiousStudentLike {
   idSiswa: string;
   timestampDaftar: string;
+  registeredAt: string;
+  waktuDaftar: string;
   emailWali: string;
   namaWali: string;
   noWa: string;
@@ -65,7 +67,9 @@ export interface FictitiousStudentLike {
   tokenAkses: string;
   kuotaTerpakai: number;
   batasKuota: number;
+  kuotaPerMapel: Record<string, number>;
   statusTiketFinal: 'AKTIF_LUNAS' | 'TERKUNCI';
+  tiketFinalPerMapel: Record<string, 'AKTIF_LUNAS' | 'TERKUNCI'>;
   rowIndex?: number;
   isFictitious?: boolean;
 }
@@ -88,7 +92,7 @@ export interface FictitiousResultLike {
   pelanggaranTab: number;
   namaWali?: string;
   noWa?: string;
-  statusTiketFinal?: string;
+  statusTiketFinal?: 'AKTIF_LUNAS' | 'TERKUNCI';
   isFictitious?: boolean;
 }
 
@@ -282,14 +286,21 @@ export function generateUniqueFictitiousBatch(params: {
   }[];
   existingResultCount?: number;
   now?: number;
+  durasiUjianMenit?: number;
+  batasKuota?: number;
 }): {
   students: FictitiousStudentLike[];
   results: FictitiousResultLike[];
   passCount: number;
   failCount: number;
 } {
+  const TOTAL_SOAL_TAMPIL = 20;
   const targetCount = Math.min(500, Math.max(1, Math.floor(Number(params.count) || 100)));
-  const now = typeof params.now === 'number' ? params.now : Date.now();
+  const now = typeof params.now === 'number' && Number.isFinite(params.now) ? params.now : Date.now();
+  const maxDurationSec = Math.max(300, (Number(params.durasiUjianMenit) || 20) * 60);
+  const minDurationSec = Math.min(360, Math.max(120, Math.floor(maxDurationSec * 0.25)));
+  const safeMaxDurationSec = Math.max(minDurationSec + 60, maxDurationSec - 30);
+  const batasKuota = Math.max(1, Number(params.batasKuota) || 2);
   const baseResultIndex = typeof params.existingResultCount === 'number' ? params.existingResultCount : params.existingResults.length;
 
   const usedNames = new Set<string>();
@@ -465,8 +476,9 @@ export function generateUniqueFictitiousBatch(params: {
   const categories = ['KATEGORI A (PAUD/TK)', 'KATEGORI B (SD/MI)', 'KATEGORI C (SMP/MTs)'];
   const subjects = ['Matematika', 'IPA', 'Bahasa Indonesia', 'Bahasa Inggris'];
   const examTypes = ['Babak Penyisihan', 'Babak Penyisihan', 'Babak Penyisihan', 'Babak Final', 'Simulasi Ujian'];
-  const passScorePool = [100, 95, 95, 90, 90, 85, 85, 80, 80, 75, 75, 70];
-  const failScorePool = [40, 45, 50, 55, 60, 65];
+  // Exact 20-question correct answer counts (score = totalBenar * 5, totalSalah = 20 - totalBenar)
+  const passCorrectPool = [20, 19, 19, 18, 18, 17, 17, 16, 16, 15, 15, 14]; // 70..100
+  const failCorrectPool = [8, 9, 10, 11, 12, 13]; // 40..65
 
   // Exact 30% fail / 70% pass plan, shuffled cleanly so distribution isn't robotic
   const failPlan = shuffleInPlace(buildFictitiousOutcomePlan(targetCount));
@@ -486,7 +498,8 @@ export function generateUniqueFictitiousBatch(params: {
     const kategori = categories[(i + crypto.randomInt(categories.length)) % categories.length];
     const primaryIdx = crypto.randomInt(subjects.length);
     const primaryMapel = subjects[primaryIdx];
-    const multiMapel = i % 3 === 0 ? `${primaryMapel}, ${subjects[(primaryIdx + 1) % subjects.length]}` : primaryMapel;
+    // 1:1 exact match between registered subject (pilihanMapel) and tested exam subject (mataPelajaran)
+    const registeredMapel = primaryMapel;
 
     const schoolList = SCHOOLS_BY_CATEGORY[kategori] || SCHOOLS_BY_CATEGORY['KATEGORI B (SD/MI)'];
     const namaSekolah = schoolList[crypto.randomInt(schoolList.length)];
@@ -497,13 +510,25 @@ export function generateUniqueFictitiousBatch(params: {
     const rw = String(1 + crypto.randomInt(9)).padStart(2, '0');
     const alamat = `${streetName} No. ${houseNo}, RT ${rt}/RW ${rw}, ${kota}`;
 
-    const daysAgo = crypto.randomInt(21);
-    const hours = 7 + crypto.randomInt(14);
-    const minutes = crypto.randomInt(60);
-    const seconds = crypto.randomInt(60);
-    const recordDate = new Date(now - daysAgo * 86400000);
-    recordDate.setHours(hours, minutes, seconds, 0);
-    const timeStr = recordDate.toISOString().replace('T', ' ').slice(0, 19);
+    const durationSeconds =
+      minDurationSec + crypto.randomInt(Math.max(1, safeMaxDurationSec - minDurationSec + 1));
+
+    // Realistic WIB daytime (08:00–20:00 WIB = 01:00–13:00 UTC) and guaranteed <= now
+    const daysAgo = 1 + crypto.randomInt(14);
+    const wibHour = 8 + crypto.randomInt(12); // 08..19 WIB
+    const utcHour = wibHour - 7; // 01..12 UTC
+    const examMinute = crypto.randomInt(60);
+    const examSecond = crypto.randomInt(60);
+    const examDate = new Date(now - daysAgo * 86400000);
+    examDate.setUTCHours(utcHour, examMinute, examSecond, 0);
+    const examFinishMs = Math.min(examDate.getTime(), now - 60_000);
+    const examStartMs = examFinishMs - durationSeconds * 1000;
+    // Registration MUST precede exam start (between 15 minutes and 36 hours earlier)
+    const regLeadMs = (900 + crypto.randomInt(128_700)) * 1000;
+    const regMs = examStartMs - regLeadMs;
+
+    const regIso = new Date(regMs).toISOString();
+    const examFinishIso = new Date(examFinishMs).toISOString();
 
     const tokenAkses = pickUniqueToken();
     const idSiswa = pickUniqueStudentId(i);
@@ -515,24 +540,30 @@ export function generateUniqueFictitiousBatch(params: {
     const jenisUjian = isFail
       ? (i % 4 === 0 ? 'Simulasi Ujian' : 'Babak Penyisihan')
       : examTypes[crypto.randomInt(examTypes.length)];
+    const isSimulation = jenisUjian.toLowerCase().includes('simulasi');
     const isFinalStage = !isFail && jenisUjian === 'Babak Final';
     const statusTiketFinal: 'AKTIF_LUNAS' | 'TERKUNCI' = isFail
       ? 'TERKUNCI'
       : (isFinalStage || i % 2 === 0 ? 'AKTIF_LUNAS' : 'TERKUNCI');
 
-    const score = isFail
-      ? failScorePool[crypto.randomInt(failScorePool.length)]
-      : passScorePool[crypto.randomInt(passScorePool.length)];
-    const totalBenar = Math.round(score / 5);
-    const totalSalah = 20 - totalBenar;
-    const durationSeconds = 420 + crypto.randomInt(720);
+    // Simulasi Ujian does not consume 2x quota; Penyisihan uses 1; Final uses 2 (clamped to batasKuota)
+    const usedQuota = isSimulation ? 0 : isFinalStage ? Math.min(2, batasKuota) : 1;
+
+    // Derive score strictly from TOTAL_SOAL_TAMPIL = 20 so B + S === 20 and nilai === B * 5
+    const totalBenar = isFail
+      ? failCorrectPool[crypto.randomInt(failCorrectPool.length)]
+      : passCorrectPool[crypto.randomInt(passCorrectPool.length)];
+    const totalSalah = TOTAL_SOAL_TAMPIL - totalBenar;
+    const score = Math.round((totalBenar / TOTAL_SOAL_TAMPIL) * 100);
 
     if (isFail) actualFailCount++;
     else actualPassCount++;
 
     newStudents.push({
       idSiswa,
-      timestampDaftar: timeStr,
+      timestampDaftar: regIso,
+      registeredAt: regIso,
+      waktuDaftar: regIso,
       emailWali,
       namaWali,
       noWa,
@@ -541,25 +572,27 @@ export function generateUniqueFictitiousBatch(params: {
       alamat,
       kota,
       kategoriKelas: kategori,
-      pilihanMapel: multiMapel,
+      pilihanMapel: registeredMapel,
       tokenAkses,
-      kuotaTerpakai: isFinalStage ? 2 : 1,
-      batasKuota: 2,
+      kuotaTerpakai: usedQuota,
+      batasKuota,
+      kuotaPerMapel: { [registeredMapel]: usedQuota },
       statusTiketFinal,
+      tiketFinalPerMapel: { [registeredMapel]: statusTiketFinal },
       isFictitious: true,
     });
 
     newResults.push({
       idHasil,
       rowIndex: baseResultIndex + i + 2,
-      timestamp: timeStr,
+      timestamp: examFinishIso,
       tokenAkses,
       namaAnak,
       namaSekolah,
       kota,
       kategoriKelas: kategori,
       jenisUjian,
-      mataPelajaran: primaryMapel,
+      mataPelajaran: registeredMapel,
       nilaiAkhir: score,
       totalBenar,
       totalSalah,

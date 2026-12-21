@@ -108,6 +108,17 @@ export interface EditableResultPayload {
   statusTiketFinal?: 'AKTIF_LUNAS' | 'TERKUNCI' | string;
 }
 
+export interface PublicWinnerRow {
+  namaAnak: string;
+  namaSekolah: string;
+  kategoriKelas: string;
+  mataPelajaran: string;
+  jenisUjian: string;
+  nilaiAkhir: number;
+  isLolos: boolean;
+  statusLolos: string;
+}
+
 export interface SystemConfig {
   ANTI_CHEAT_ENABLED: string;
   JADWAL_PENYISIHAN_MULAI: string;
@@ -146,12 +157,66 @@ export class CbtService {
     return this.adminSessionToken.length > 0;
   }
 
+  private getAdminRequestOptions(extraHeaders?: Record<string, string>) {
+    const headerMap: Record<string, string> = {
+      'X-Requested-With': 'XMLHttpRequest',
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Pragma: 'no-cache',
+      ...(extraHeaders || {}),
+    };
+    if (this.adminSessionToken) {
+      headerMap['Authorization'] = `Bearer ${this.adminSessionToken}`;
+    }
+    return {
+      headers: new HttpHeaders(headerMap),
+      withCredentials: true,
+    };
+  }
+
+  private getNoCacheHeaders() {
+    return new HttpHeaders({
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      Pragma: 'no-cache',
+    });
+  }
+
   getPublicConfig(): Observable<any> {
-    return this.http.get('/api/config/public');
+    return this.http.get(`/api/config/public?_t=${Date.now()}`, {
+      headers: this.getNoCacheHeaders(),
+    });
+  }
+
+  getPublicWinners(): Observable<{
+    status: string;
+    syncRevision?: number;
+    cacheEpoch?: number;
+    updatedAt?: string;
+    total: number;
+    winners: PublicWinnerRow[];
+  }> {
+    return this.http.get<any>(`/api/public/winners?_t=${Date.now()}`, {
+      headers: this.getNoCacheHeaders(),
+    });
+  }
+
+  getSyncState(): Observable<{
+    status: string;
+    revision: number;
+    cacheEpoch: number;
+    updatedAt: string;
+    lastMutationReason: string;
+    wipedAt: string | null;
+    totalStudents: number;
+    totalResults: number;
+    totalQuestions: number;
+  }> {
+    return this.http.get<any>(`/api/sync/state?_t=${Date.now()}`, {
+      headers: this.getNoCacheHeaders(),
+    });
   }
 
   saveConfig(config: Partial<SystemConfig>): Observable<any> {
-    return this.http.post('/api/config', config);
+    return this.http.post('/api/config', config, this.getAdminRequestOptions());
   }
 
   verifyStudentLogin(data: {
@@ -184,27 +249,36 @@ export class CbtService {
     waktuPengerjaanDetik: number;
     pelanggaranTab: number;
     questionIds?: string[];
+    clientSubmissionId?: string;
   }): Observable<any> {
     return this.http.post('/api/students/submit-exam', payload);
   }
 
   verifyAdminLogin(credentials: { username: string; password: string }): Observable<any> {
-    return this.http.post('/api/admin/login', credentials);
+    return this.http.post('/api/admin/login', credentials, {
+      headers: new HttpHeaders({ 'X-Requested-With': 'XMLHttpRequest' }),
+      withCredentials: true,
+    });
+  }
+
+  checkAdminSession(): Observable<any> {
+    return this.http.get(`/api/admin/session?_t=${Date.now()}`, this.getAdminRequestOptions());
+  }
+
+  logoutAdmin(): Observable<any> {
+    return this.http.post('/api/admin/logout', {}, this.getAdminRequestOptions());
+  }
+
+  purgeParticipantsAndCache(): Observable<any> {
+    return this.http.post('/api/admin/purge-participants', {}, this.getAdminRequestOptions());
   }
 
   getAdminData(): Observable<any> {
-    const headers = new HttpHeaders({
-      'Cache-Control': 'no-cache, no-store, must-revalidate',
-      Pragma: 'no-cache',
-    });
-    return this.http.get(`/api/admin/data?_t=${Date.now()}`, { headers });
+    return this.http.get(`/api/admin/data?_t=${Date.now()}`, this.getAdminRequestOptions());
   }
 
   updateSingleResult(data: EditableResultPayload): Observable<any> {
-    const headers = this.adminSessionToken
-      ? new HttpHeaders({ Authorization: `Bearer ${this.adminSessionToken}` })
-      : new HttpHeaders();
-    return this.http.post('/api/admin/results/update', data, { headers });
+    return this.http.post('/api/admin/results/update', data, this.getAdminRequestOptions());
   }
 
   checkStudentFinalStatus(payload: {
@@ -229,13 +303,14 @@ export class CbtService {
           mataPelajaran?: string;
         }
   ): Observable<any> {
+    const opts = this.getAdminRequestOptions();
     if (typeof target === 'object' && target !== null) {
-      return this.http.post('/api/admin/students/toggle-final', target);
+      return this.http.post('/api/admin/students/toggle-final', target, opts);
     }
     if (typeof target === 'string') {
-      return this.http.post('/api/admin/students/toggle-final', { tokenAkses: target });
+      return this.http.post('/api/admin/students/toggle-final', { tokenAkses: target }, opts);
     }
-    return this.http.post('/api/admin/students/toggle-final', { rowIndex: target });
+    return this.http.post('/api/admin/students/toggle-final', { rowIndex: target }, opts);
   }
 
   bulkFinalTicket(
@@ -243,11 +318,19 @@ export class CbtService {
     status: string,
     extra?: { ids?: string[]; tokens?: string[]; targets?: any[] }
   ): Observable<any> {
-    return this.http.post('/api/admin/students/bulk-final', { list, status, ...(extra || {}) });
+    return this.http.post(
+      '/api/admin/students/bulk-final',
+      { list, status, ...(extra || {}) },
+      this.getAdminRequestOptions()
+    );
   }
 
   resetQuota(mode: 'MASSAL' | 'INDIVIDU', targetId?: string, mataPelajaran?: string): Observable<any> {
-    return this.http.post('/api/admin/students/reset-quota', { mode, targetId, mataPelajaran });
+    return this.http.post(
+      '/api/admin/students/reset-quota',
+      { mode, targetId, mataPelajaran },
+      this.getAdminRequestOptions()
+    );
   }
 
   exportAdminContacts(params: {
@@ -261,11 +344,14 @@ export class CbtService {
       deduplicate: String(params.deduplicate !== false),
       format: 'json',
     });
-    return this.http.get(`/api/admin/students/export-contacts?${query.toString()}`);
+    return this.http.get(
+      `/api/admin/students/export-contacts?${query.toString()}`,
+      this.getAdminRequestOptions()
+    );
   }
 
   updateStudent(payload: any): Observable<any> {
-    return this.http.post('/api/admin/students/update', payload);
+    return this.http.post('/api/admin/students/update', payload, this.getAdminRequestOptions());
   }
 
   setStudentFinalAward(payload: {
@@ -274,31 +360,43 @@ export class CbtService {
     rowIndex?: number;
     award: string;
   }): Observable<any> {
-    return this.http.post('/api/admin/students/set-award', payload);
+    return this.http.post('/api/admin/students/set-award', payload, this.getAdminRequestOptions());
   }
 
   saveQuestion(question: Partial<Question>): Observable<any> {
-    return this.http.post('/api/admin/questions/save', question);
+    return this.http.post('/api/admin/questions/save', question, this.getAdminRequestOptions());
   }
 
   importQuestions(questions: any[]): Observable<any> {
-    return this.http.post('/api/admin/questions/import', questions);
+    return this.http.post('/api/admin/questions/import', questions, this.getAdminRequestOptions());
   }
 
   deleteResult(idHasil: string, tokenAkses?: string, rowIndex?: number): Observable<any> {
-    return this.http.post('/api/admin/results/delete', { idHasil, tokenAkses, rowIndex });
+    return this.http.post(
+      '/api/admin/results/delete',
+      { idHasil, tokenAkses, rowIndex },
+      this.getAdminRequestOptions()
+    );
   }
 
   deleteResultsBulk(idHasilList: string[]): Observable<any> {
-    return this.http.post('/api/admin/results/delete-bulk', { idHasilList });
+    return this.http.post(
+      '/api/admin/results/delete-bulk',
+      { idHasilList },
+      this.getAdminRequestOptions()
+    );
   }
 
   seedFictitiousResults(count: number): Observable<any> {
-    return this.http.post('/api/admin/results/seed-fictitious', { count });
+    return this.http.post(
+      '/api/admin/results/seed-fictitious',
+      { count },
+      this.getAdminRequestOptions()
+    );
   }
 
   deleteFictitiousData(): Observable<any> {
-    return this.http.post('/api/admin/fictitious/delete', {});
+    return this.http.post('/api/admin/fictitious/delete', {}, this.getAdminRequestOptions());
   }
 
   deleteStudent(
@@ -307,30 +405,42 @@ export class CbtService {
     rowIndex?: number,
     extra?: { namaAnak?: string; noWa?: string }
   ): Observable<any> {
-    return this.http.post('/api/admin/students/delete', {
-      idSiswa,
-      tokenAkses,
-      rowIndex,
-      ...(extra || {}),
-    });
+    return this.http.post(
+      '/api/admin/students/delete',
+      {
+        idSiswa,
+        tokenAkses,
+        rowIndex,
+        ...(extra || {}),
+      },
+      this.getAdminRequestOptions()
+    );
   }
 
   deleteStudentsBulk(
     idList: string[],
     targets?: { idSiswa?: string; tokenAkses?: string; rowIndex?: number; namaAnak?: string; noWa?: string }[]
   ): Observable<any> {
-    return this.http.post('/api/admin/students/delete-bulk', {
-      idList,
-      ...(Array.isArray(targets) && targets.length > 0 ? { targets } : {}),
-    });
+    return this.http.post(
+      '/api/admin/students/delete-bulk',
+      {
+        idList,
+        ...(Array.isArray(targets) && targets.length > 0 ? { targets } : {}),
+      },
+      this.getAdminRequestOptions()
+    );
   }
 
   deleteQuestion(idSoal: string): Observable<any> {
-    return this.http.post('/api/admin/questions/delete', { idSoal });
+    return this.http.post('/api/admin/questions/delete', { idSoal }, this.getAdminRequestOptions());
   }
 
   deleteQuestionsBulk(idSoalList: string[]): Observable<any> {
-    return this.http.post('/api/admin/questions/delete-bulk', { idSoalList });
+    return this.http.post(
+      '/api/admin/questions/delete-bulk',
+      { idSoalList },
+      this.getAdminRequestOptions()
+    );
   }
 
   generateQuestionsAi(params: {
@@ -342,7 +452,7 @@ export class CbtService {
     kurikulum?: string;
     tingkatKesulitan?: string;
   }): Observable<any> {
-    return this.http.post('/api/admin/questions/ai-generate', params);
+    return this.http.post('/api/admin/questions/ai-generate', params, this.getAdminRequestOptions());
   }
 
   registerSchoolBatch(payload: any): Observable<any> {
@@ -350,33 +460,30 @@ export class CbtService {
   }
 
   exportFullBackup(): Observable<any> {
-    const headers = new HttpHeaders({
-      'Cache-Control': 'no-cache, no-store, must-revalidate',
-      Pragma: 'no-cache',
-      ...(this.adminSessionToken
-        ? { Authorization: `Bearer ${this.adminSessionToken}` }
-        : {}),
-    });
-    return this.http.get(`/api/admin/backup/export?_t=${Date.now()}`, { headers });
+    return this.http.get(`/api/admin/backup/export?_t=${Date.now()}`, this.getAdminRequestOptions());
   }
 
   restoreFullBackup(data: any): Observable<any> {
-    const headers = this.adminSessionToken
-      ? new HttpHeaders({ Authorization: `Bearer ${this.adminSessionToken}` })
-      : new HttpHeaders();
-    return this.http.post('/api/admin/backup/restore', data, { headers });
+    return this.http.post('/api/admin/backup/restore', data, this.getAdminRequestOptions());
   }
 
   generateAiStimulusImage(payload: { provider: string; prompt: string; apiKey?: string; idSoal?: string }): Observable<any> {
-    return this.http.post('/api/admin/questions/generate-image-ai', payload);
+    return this.http.post(
+      '/api/admin/questions/generate-image-ai',
+      payload,
+      this.getAdminRequestOptions()
+    );
   }
 
   resetDatabase(): Observable<any> {
-    return this.http.post('/api/admin/reset-database', {});
+    return this.http.post('/api/admin/reset-database', {}, this.getAdminRequestOptions());
   }
 
   getExternalSyncStatus(): Observable<ExternalSyncStatusResponse> {
-    return this.http.get<ExternalSyncStatusResponse>('/api/admin/sync/status');
+    return this.http.get<ExternalSyncStatusResponse>(
+      `/api/admin/sync/status?_t=${Date.now()}`,
+      this.getAdminRequestOptions()
+    );
   }
 
   updateExternalSyncConfig(payload: {
@@ -386,27 +493,35 @@ export class CbtService {
     exportUrl: string;
     syncToken?: string;
   }): Observable<any> {
-    return this.http.post('/api/admin/sync/config', payload);
+    return this.http.post('/api/admin/sync/config', payload, this.getAdminRequestOptions());
   }
 
   pushExternalSync(): Observable<any> {
-    return this.http.post('/api/admin/sync/push', {});
+    return this.http.post('/api/admin/sync/push', {}, this.getAdminRequestOptions());
   }
 
   pullExternalSync(): Observable<any> {
-    return this.http.post('/api/admin/sync/pull', {});
+    return this.http.post('/api/admin/sync/pull', {}, this.getAdminRequestOptions());
   }
 
   testExternalSyncConnection(): Observable<{ status: string; diagnostic: ExternalSyncDiagnostic; sync: ExternalSyncStatusResponse['sync'] }> {
-    return this.http.post<{ status: string; diagnostic: ExternalSyncDiagnostic; sync: ExternalSyncStatusResponse['sync'] }>('/api/admin/sync/test', {});
+    return this.http.post<{ status: string; diagnostic: ExternalSyncDiagnostic; sync: ExternalSyncStatusResponse['sync'] }>(
+      '/api/admin/sync/test',
+      {},
+      this.getAdminRequestOptions()
+    );
   }
 
   getExternalSyncPayload(): Observable<any> {
-    return this.http.get('/api/admin/sync/payload');
+    return this.http.get(`/api/admin/sync/payload?_t=${Date.now()}`, this.getAdminRequestOptions());
   }
 
   importExternalSyncSnapshot(payload: Record<string, any> | unknown[]): Observable<any> {
-    return this.http.post('/api/admin/sync/import-snapshot', payload);
+    return this.http.post(
+      '/api/admin/sync/import-snapshot',
+      payload,
+      this.getAdminRequestOptions()
+    );
   }
 
   updatePuspresnasSyncConfig(payload: {
@@ -418,11 +533,11 @@ export class CbtService {
     exportUrl?: string;
     baseUrl?: string;
   }): Observable<any> {
-    return this.http.post('/api/admin/puspresnas/config', payload);
+    return this.http.post('/api/admin/puspresnas/config', payload, this.getAdminRequestOptions());
   }
 
   syncPuspresnasNow(): Observable<any> {
-    return this.http.post('/api/admin/puspresnas/sync', {});
+    return this.http.post('/api/admin/puspresnas/sync', {}, this.getAdminRequestOptions());
   }
 
   previewPuspresnasDocument(payload: {
@@ -482,95 +597,15 @@ export class CbtService {
     nisn?: string;
     mataPelajaran?: string;
   }): Observable<HttpResponse<Blob>> {
-    const headers = this.adminSessionToken
-      ? new HttpHeaders({ Authorization: `Bearer ${this.adminSessionToken}` })
-      : new HttpHeaders();
+    const opts = this.getAdminRequestOptions();
     return this.http.post('/api/admin/puspresnas-docs/download', payload, {
-      headers,
-      responseType: 'blob',
-      observe: 'response',
-    });
-  }
-
-  getWaCsAiKnowledgeMeta(): Observable<{
-    status: string;
-    syncedConfig: {
-      rekeningPembayaran: string;
-      waAdminFinal: string;
-      durasiUjianMenit: string;
-      batasKuotaUjian: string;
-    };
-    documents: KnowledgeBaseDocMeta[];
-  }> {
-    return this.http.get<any>(`/api/admin/knowledge-base/wa-cs-ai/meta?_t=${Date.now()}`, {
-      headers: new HttpHeaders({
-        'Cache-Control': 'no-cache, no-store, must-revalidate',
-        Pragma: 'no-cache',
-      }),
-    });
-  }
-
-  previewWaCsAiKnowledgePdf(docId: KnowledgeBaseDocId): Observable<{
-    status: string;
-    docId: KnowledgeBaseDocId;
-    docCode: string;
-    title: string;
-    fileName: string;
-    pageCount: number;
-    pages?: string[];
-    pdfBase64?: string;
-  }> {
-    const headers = this.adminSessionToken
-      ? new HttpHeaders({ Authorization: `Bearer ${this.adminSessionToken}` })
-      : new HttpHeaders();
-    return this.http.post<any>(
-      '/api/admin/knowledge-base/wa-cs-ai/preview',
-      { docId },
-      { headers }
-    );
-  }
-
-  downloadWaCsAiKnowledgePdf(
-    docId: KnowledgeBaseDocId
-  ): Observable<HttpResponse<Blob>> {
-    const pathMap: Record<KnowledgeBaseDocId, string> = {
-      'pendaftaran-final': '/api/knowledge-base/wa-cs-ai/pendaftaran-final.pdf',
-      'pembayaran-exclusive-puspresnas':
-        '/api/knowledge-base/wa-cs-ai/pembayaran-exclusive-puspresnas.pdf',
-      'panduan-cek-lolos-juara': '/api/knowledge-base/wa-cs-ai/panduan-cek-lolos-juara.pdf',
-      'panduan-pendaftaran-login-cbt-anticheat':
-        '/api/knowledge-base/wa-cs-ai/panduan-pendaftaran-login-cbt-anticheat.pdf',
-      'kemitraan-sekolah-esertifikat-bonus-privasi':
-        '/api/knowledge-base/wa-cs-ai/kemitraan-sekolah-esertifikat-bonus-privasi.pdf',
-    };
-    const basePath = pathMap[docId] || '/api/knowledge-base/wa-cs-ai/pendaftaran-final.pdf';
-    return this.http.get(`${basePath}?download=1&_t=${Date.now()}`, {
+      ...opts,
       responseType: 'blob',
       observe: 'response',
     });
   }
 }
 
-export type KnowledgeBaseDocId =
-  | 'pendaftaran-final'
-  | 'pembayaran-exclusive-puspresnas'
-  | 'panduan-cek-lolos-juara'
-  | 'panduan-pendaftaran-login-cbt-anticheat'
-  | 'kemitraan-sekolah-esertifikat-bonus-privasi';
-
-export interface KnowledgeBaseDocMeta {
-  id: KnowledgeBaseDocId;
-  docCode: string;
-  version: string;
-  issuedDate: string;
-  fileName: string;
-  title: string;
-  subtitle: string;
-  downloadUrl: string;
-  inlineUrl: string;
-  keyFacts: { label: string; value: string }[];
-  chapters: { number: string; title: string; summary: string }[];
-}
 
 export interface ExternalSyncDiagnostic {
   status: 'connected' | 'auth_bridge_blocked' | 'unauthorized' | 'error';
@@ -660,25 +695,7 @@ export interface ExternalSyncStatusResponse {
 }
 
 // Referensi Kode Wajib untuk Utilitas Format Waktu & Perhitungan Rekapitulasi:
-export function formatWaktuDaftar(dateInput: any): string {
-  if (!dateInput) return '-';
-  const date = new Date(dateInput);
-  if (isNaN(date.getTime())) return String(dateInput);
-  return (
-    new Intl.DateTimeFormat('id-ID', {
-      timeZone: 'Asia/Jakarta',
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false
-    })
-      .format(date)
-      .replace(/\./g, ':') + ' WIB'
-  );
-}
+export { formatWaktuDaftar } from '../utils/export-report';
 
 export function hitungRekapUjian(jumlahBenar: any) {
   const TOTAL_SOAL_TAMPIL = 20; // Jangan gunakan total bank soal (50)

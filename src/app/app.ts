@@ -11,7 +11,7 @@ import { CommonModule } from '@angular/common';
 import { ReactiveFormsModule, FormBuilder, Validators, FormArray, FormGroup, FormControl } from '@angular/forms';
 import { MatIconModule } from '@angular/material/icon';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
-import { CbtService, ClosingBonusItem, EditableResultPayload, KnowledgeBaseDocId, KnowledgeBaseDocMeta, Question, Student, ExamResult, SystemConfig, ExternalSyncDiagnostic, ExternalSyncStatusResponse, formatWaktuDaftar, hitungRekapUjian } from './services/cbt';
+import { CbtService, ClosingBonusItem, EditableResultPayload, PublicWinnerRow, Question, Student, ExamResult, SystemConfig, ExternalSyncDiagnostic, ExternalSyncStatusResponse, formatWaktuDaftar, hitungRekapUjian } from './services/cbt';
 import { MetaPixelService } from './services/meta-pixel.service';
 import { FINAL_TICKET_PRICE_IDR, OFFICIAL_FINAL_TICKET_BANK, shouldTrackFinalPurchase } from './services/meta-pixel-events';
 import { BRAND_LOGOS, WA_TEMPLATES } from './constants/brand';
@@ -39,6 +39,16 @@ import {
 } from './utils/certificate-award';
 import { countAnsweredQuestions, shouldAutoPromptFinishExam } from './utils/exam-completion';
 import {
+  EnrichedRekapExportRow,
+  buildEnrichedRekapExportRows,
+  buildFilterSummaryText,
+  buildRekapExcelExportData,
+  buildRekapPdfTableData,
+  buildStudentsExcelExportData,
+  buildStudentsPdfTableData,
+  normalizeExamScoreFields,
+} from './utils/export-report';
+import {
   PuspresnasPreviewDocType,
   PuspresnasPreviewViewMode,
   PuspresnasPreviewZoomMode,
@@ -61,9 +71,19 @@ import {
   parseStudentSubjects,
 } from '../server/subject-policy-utils';
 import { parseAndValidateBackupPayload } from '../server/backup-restore-utils';
+import {
+  ExamReceiptLike,
+  buildExamReceiptFilename,
+  buildQuestionSpeechChunks,
+  formatReceiptDuration,
+  formatReceiptTicketStatus,
+  formatReceiptTimestamp,
+  getSpeechErrorMessage,
+  isEnglishQuestion,
+} from './utils/speech-and-receipt';
 
 type PortalRole = 'SISWA' | 'REGISTER' | 'ADMIN';
-type AdminTab = 'REKAP' | 'PESERTA' | 'SOAL' | 'CONFIG' | 'META' | 'KB_WA_CS';
+type AdminTab = 'REKAP' | 'PESERTA' | 'SOAL' | 'CONFIG' | 'META';
 type RekapSegment = 'ALL' | 'Simulasi Ujian' | 'Babak Penyisihan' | 'Babak Final';
 
 @Component({
@@ -144,6 +164,7 @@ export class App implements OnInit, OnDestroy {
   readonly editResultError = signal<string>('');
   readonly editResultExtraKategori = signal<string>('');
   readonly editResultExtraMapel = signal<string>('');
+  readonly editStudentExtraKategori = signal<string>('');
   readonly editResultKategoriOptions: readonly string[] = [
     'KATEGORI A (PAUD/TK)',
     'KATEGORI B (SD/MI)',
@@ -177,6 +198,12 @@ export class App implements OnInit, OnDestroy {
   readonly showConfirmSubmitModal = signal<boolean>(false);
   readonly showResultModal = signal<boolean>(false);
   readonly lastReceipt = signal<any | null>(null);
+  readonly isDownloadingReceipt = signal<boolean>(false);
+  readonly isSubmittingRegistration = signal<boolean>(false);
+  readonly isSubmittingSchoolReg = signal<boolean>(false);
+  readonly isSubmittingExam = signal<boolean>(false);
+  readonly isOnline = signal<boolean>(true);
+  readonly pendingExamSubmitPayload = signal<any | null>(null);
 
   // Poin 11 & 12: Mismatch Registration Modal
   readonly showMismatchModal = signal<boolean>(false);
@@ -196,10 +223,12 @@ export class App implements OnInit, OnDestroy {
   readonly showBackupModal = signal<boolean>(false);
   readonly isExportingBackup = signal<boolean>(false);
   readonly isRestoringBackup = signal<boolean>(false);
+  readonly isPurgingParticipants = signal<boolean>(false);
   readonly backupStatusBanner = signal<{ type: 'success' | 'error'; message: string } | null>(null);
 
   // Poin 18: Modal Publik Cek Data Peserta Lolos & Data Juara (7 Kolom Sensitif Disembunyikan)
   readonly showPublicWinnersModal = signal<boolean>(false);
+  readonly publicWinners = signal<PublicWinnerRow[]>([]);
   readonly publicSearchKeyword = signal<string>('');
   readonly publicFilterJenjang = signal<string>('ALL');
   readonly publicFilterMapel = signal<string>('ALL');
@@ -294,42 +323,6 @@ export class App implements OnInit, OnDestroy {
   readonly userGuideMeta = USER_GUIDE_META;
   readonly userGuideSections = USER_GUIDE_SECTIONS;
 
-  // Knowledge Base WA CS AI (PDF) State (Admin Tab 6)
-  readonly knowledgeBaseDocs = signal<KnowledgeBaseDocMeta[]>([]);
-  readonly knowledgeBaseSyncedConfig = signal<{
-    rekeningPembayaran: string;
-    waAdminFinal: string;
-    durasiUjianMenit: string;
-    batasKuotaUjian: string;
-  } | null>(null);
-  readonly isLoadingKnowledgeMeta = signal<boolean>(false);
-  readonly knowledgeMetaError = signal<string>('');
-  readonly downloadingKnowledgeDocId = signal<KnowledgeBaseDocId | null>(null);
-  readonly showKnowledgePreviewModal = signal<boolean>(false);
-  readonly activeKnowledgePreviewId = signal<KnowledgeBaseDocId>('pendaftaran-final');
-  readonly isLoadingKnowledgePreview = signal<boolean>(false);
-  readonly knowledgePreviewError = signal<string>('');
-  readonly knowledgePreviewData = signal<{
-    docId: KnowledgeBaseDocId;
-    docCode: string;
-    title: string;
-    fileName: string;
-    pageCount: number;
-    pages: string[];
-  } | null>(null);
-  readonly knowledgePreviewPageIndex = signal<number>(0);
-  readonly knowledgePreviewViewMode = signal<'single' | 'all'>('single');
-  readonly knowledgePreviewPageNumbers = computed<number[]>(() => {
-    const count = this.knowledgePreviewData()?.pageCount || 0;
-    return Array.from({ length: count }, (_, idx) => idx);
-  });
-  readonly knowledgePreviewActivePageImage = computed<string>(() => {
-    const data = this.knowledgePreviewData();
-    if (!data || !data.pages.length) return '';
-    const idx = clampPreviewPageIndex(this.knowledgePreviewPageIndex(), data.pages.length);
-    return data.pages[idx] || data.pages[0] || '';
-  });
-  private knowledgePreviewRequestSeq = 0;
   readonly showUserGuideModal = signal<boolean>(false);
   readonly activeUserGuideIndex = signal<number>(0);
   readonly zoomedGuideScreenshot = signal<{ src: string; caption: string } | null>(null);
@@ -413,8 +406,25 @@ export class App implements OnInit, OnDestroy {
   private examIntervalId: any = null;
   private scheduleCountdownIntervalId: any = null;
   private adminAutoSyncIntervalId: any = null;
+  private speechSessionId = 0;
+  private speechStartTimer: any = null;
+  private speechKeepAliveTimer: any = null;
+  private activeSpeechUtterance: SpeechSynthesisUtterance | null = null;
   private adminSyncEpoch = 0;
   private pendingAdminMutations = 0;
+  private syncEventSource: EventSource | null = null;
+  private sseReconnectTimer: any = null;
+  private sseReconnectDelayMs = 2000;
+  private syncBroadcastChannel: BroadcastChannel | null = null;
+  private lastSeenSyncRevision = 0;
+  private lastSeenCacheEpoch = 0;
+  private pendingSyncRefresh = false;
+  private visibilityChangeHandler: (() => void) | null = null;
+  private windowFocusHandler: (() => void) | null = null;
+  private onlineHandler: (() => void) | null = null;
+  private offlineHandler: (() => void) | null = null;
+  private currentExamSubmissionId = '';
+  private readonly PENDING_EXAM_SUBMIT_KEY = 'cbt_pending_exam_submission_v1';
 
   // Forms
   readonly studentLoginForm = this.fb.group({
@@ -556,7 +566,7 @@ export class App implements OnInit, OnDestroy {
     nisn: [''],
     namaWali: ['', Validators.required],
     namaSekolah: ['', Validators.required],
-    alamat: ['', Validators.required],
+    alamat: [''],
     kota: [''],
     noWa: ['', Validators.required],
     kategoriKelas: ['KATEGORI B (SD/MI)', Validators.required],
@@ -619,20 +629,13 @@ export class App implements OnInit, OnDestroy {
         return true;
       })
       .map(r => {
-        // Normalisasi hanya untuk data korup lama (> 20 soal tampil), pertahankan nilaiAkhir manual valid
-        const rekap = hitungRekapUjian(r.totalBenar);
-        const totalBenar = Number(r.totalBenar);
-        const totalSalah = Number(r.totalSalah);
-        const rawNilai = Number(r.nilaiAkhir);
-        const isLegacyCorrupted =
-          totalSalah > 20 ||
-          totalBenar + totalSalah > 20 ||
-          !Number.isFinite(rawNilai);
+        // Normalisasi hanya untuk data korup lama (> 20 soal tampil / NaN), pertahankan nilaiAkhir manual valid
+        const norm = normalizeExamScoreFields(r);
         return {
           ...r,
-          totalBenar: isLegacyCorrupted ? rekap.benar : totalBenar,
-          totalSalah: isLegacyCorrupted ? rekap.salah : totalSalah,
-          nilaiAkhir: isLegacyCorrupted ? Math.round(rekap.skor) : rawNilai
+          totalBenar: norm.totalBenar,
+          totalSalah: norm.totalSalah,
+          nilaiAkhir: norm.nilaiAkhir
         };
       });
   });
@@ -748,8 +751,8 @@ export class App implements OnInit, OnDestroy {
     const jenjang = this.publicFilterJenjang();
     const mapel = this.publicFilterMapel();
 
-    // Mengambil data hasil ujian sinkron
-    return this.adminResults()
+    // Mengambil data hasil ujian publik tanpa kolom sensitif (zero PII)
+    return this.publicWinners()
       .filter(r => {
         if (jenjang !== 'ALL' && r.kategoriKelas !== jenjang) return false;
         if (mapel !== 'ALL' && r.mataPelajaran !== mapel) return false;
@@ -761,7 +764,7 @@ export class App implements OnInit, OnDestroy {
       })
       .map((r, index) => {
         const score = Number(r.nilaiAkhir) || 0;
-        const isLolos = score >= 70;
+        const isLolos = Boolean(r.isLolos ?? score >= 70);
         return {
           no: index + 1,
           namaPeserta: r.namaAnak,
@@ -771,7 +774,7 @@ export class App implements OnInit, OnDestroy {
           babak: r.jenisUjian,
           nilaiAkhir: score,
           isLolos,
-          statusLolos: isLolos ? 'LOLOS (MEMENUHI SYARAT)' : 'GAGAL LOLOS (NILAI < 70)'
+          statusLolos: r.statusLolos || (isLolos ? 'LOLOS (MEMENUHI SYARAT)' : 'GAGAL LOLOS (NILAI < 70)')
         };
       });
   });
@@ -1031,9 +1034,14 @@ export class App implements OnInit, OnDestroy {
     this.initSchoolSiswaBlock();
 
     if (typeof window !== 'undefined') {
+      this.isOnline.set(typeof navigator !== 'undefined' ? navigator.onLine !== false : true);
       this.fetchPublicConfig();
       this.setupBrowserSecurityListeners();
       void this.generateCertificateQr(null);
+      this.loadPendingExamSubmissionFromStorage();
+      if (this.isOnline() && this.pendingExamSubmitPayload()) {
+        this.flushPendingExamSubmission(true);
+      }
 
       // Inisialisasi daftar suara Text-To-Speech (TTS)
       if ('speechSynthesis' in window) {
@@ -1043,34 +1051,226 @@ export class App implements OnInit, OnDestroy {
         };
       }
 
-      // Poin 15: Background auto-sync polling setiap 10 detik tanpa reload penuh
+      // Pulihkan token sesi admin di memori jika cookie HttpOnly masih aktif
+      this.cbtService.checkAdminSession().subscribe({
+        next: res => {
+          if (res?.authenticated && res?.adminToken) {
+            this.cbtService.setAdminSessionToken(res.adminToken);
+            if (this.activeScreen() === 'ADMIN') {
+              this.loadAdminData();
+            }
+          }
+        },
+        error: () => {
+          this.cbtService.clearAdminSessionToken();
+        }
+      });
+
+      this.setupLiveSyncListeners();
+
+      // Background auto-sync polling cadangan setiap 15 detik tanpa reload penuh
       this.adminAutoSyncIntervalId = setInterval(() => {
         if (
           this.activeScreen() === 'ADMIN' &&
-          !this.showEditResultModal() &&
-          !this.showEditStudentModal() &&
-          !this.showEditQuestionModal() &&
-          !this.showAiGeneratorModal() &&
-          !this.showAiImageModal() &&
-          !this.showBackupModal() &&
-          !this.deleteConfirmModal()
+          this.cbtService.hasAdminSessionToken() &&
+          !this.shouldPauseAutoSync()
         ) {
           this.silentAdminSync();
         }
-      }, 10000);
+      }, 15000);
 
-      // Sinkronkan ulang secara otomatis saat Admin kembali fokus ke tab browser
-      window.addEventListener('focus', () => {
-        if (
-          this.activeScreen() === 'ADMIN' &&
-          !this.showEditResultModal() &&
-          !this.showEditStudentModal() &&
-          !this.showEditQuestionModal() &&
-          !this.deleteConfirmModal()
-        ) {
-          this.silentAdminSync();
+      // Sinkronkan ulang secara otomatis saat tab kembali fokus / terlihat
+      this.windowFocusHandler = () => {
+        this.fetchPublicConfig();
+        if (this.showPublicWinnersModal()) {
+          this.refreshPublicWinnersSilent();
+        }
+        if (this.activeScreen() === 'ADMIN' && this.cbtService.hasAdminSessionToken()) {
+          if (this.shouldPauseAutoSync()) {
+            this.pendingSyncRefresh = true;
+          } else {
+            this.silentAdminSync();
+          }
+        }
+      };
+      window.addEventListener('focus', this.windowFocusHandler);
+
+      this.onlineHandler = () => {
+        this.isOnline.set(true);
+        if (!this.syncEventSource || this.syncEventSource.readyState === EventSource.CLOSED) {
+          this.connectSyncEventSource();
+        }
+        this.flushPendingExamSubmission(true);
+        this.windowFocusHandler?.();
+      };
+      window.addEventListener('online', this.onlineHandler);
+
+      this.offlineHandler = () => {
+        this.isOnline.set(false);
+      };
+      window.addEventListener('offline', this.offlineHandler);
+
+      this.visibilityChangeHandler = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+          this.windowFocusHandler?.();
+        }
+      };
+      document.addEventListener('visibilitychange', this.visibilityChangeHandler);
+    }
+  }
+
+  private shouldPauseAutoSync(): boolean {
+    return (
+      this.activeScreen() === 'EXAM' ||
+      this.showEditResultModal() ||
+      this.showEditStudentModal() ||
+      this.showEditQuestionModal() ||
+      this.showAiGeneratorModal() ||
+      this.showAiImageModal() ||
+      this.showBackupModal() ||
+      Boolean(this.deleteConfirmModal())
+    );
+  }
+
+  private flushPendingSyncRefresh() {
+    if (!this.pendingSyncRefresh || this.shouldPauseAutoSync()) return;
+    this.pendingSyncRefresh = false;
+    this.fetchPublicConfig();
+    if (this.showPublicWinnersModal()) {
+      this.refreshPublicWinnersSilent();
+    }
+    if (this.activeScreen() === 'ADMIN' && this.cbtService.hasAdminSessionToken()) {
+      this.silentAdminSync();
+    }
+  }
+
+  private broadcastSyncEvent(reason = 'mutation') {
+    try {
+      this.syncBroadcastChannel?.postMessage({ type: 'sync', reason, ts: Date.now() });
+    } catch {
+      // Ignore broadcast channel errors
+    }
+  }
+
+  private refreshPublicWinnersSilent() {
+    this.cbtService.getPublicWinners().subscribe({
+      next: res => {
+        if (res?.status === 'success' && Array.isArray(res.winners)) {
+          this.publicWinners.set(res.winners);
+        }
+      },
+      error: () => {
+        // Silent retry on next sync event
+      }
+    });
+  }
+
+  private handleIncomingSyncSignal(payload: any, force = false) {
+    const rev = Number(payload?.revision || 0);
+    const epoch = Number(payload?.cacheEpoch || 0);
+    const changed =
+      force ||
+      (rev > 0 && rev !== this.lastSeenSyncRevision) ||
+      (epoch > 0 && epoch !== this.lastSeenCacheEpoch);
+
+    if (rev > 0) this.lastSeenSyncRevision = rev;
+    if (epoch > 0) this.lastSeenCacheEpoch = epoch;
+    if (!changed) return;
+
+    if (this.shouldPauseAutoSync()) {
+      this.pendingSyncRefresh = true;
+      return;
+    }
+
+    this.fetchPublicConfig();
+    if (this.showPublicWinnersModal()) {
+      this.refreshPublicWinnersSilent();
+    }
+    if (this.activeScreen() === 'ADMIN' && this.cbtService.hasAdminSessionToken()) {
+      this.silentAdminSync();
+    }
+  }
+
+  private scheduleSseReconnect() {
+    if (typeof window === 'undefined' || this.sseReconnectTimer) return;
+    const delay = this.sseReconnectDelayMs;
+    this.sseReconnectDelayMs = Math.min(15000, Math.round(this.sseReconnectDelayMs * 1.8));
+    this.sseReconnectTimer = setTimeout(() => {
+      this.sseReconnectTimer = null;
+      this.connectSyncEventSource();
+    }, delay);
+  }
+
+  private connectSyncEventSource() {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return;
+    if (this.sseReconnectTimer) {
+      clearTimeout(this.sseReconnectTimer);
+      this.sseReconnectTimer = null;
+    }
+    if (this.syncEventSource) {
+      try {
+        this.syncEventSource.close();
+      } catch {
+        // ignore close error
+      }
+      this.syncEventSource = null;
+    }
+
+    try {
+      const es = new EventSource('/api/sync/stream');
+      this.syncEventSource = es;
+      es.addEventListener('open', () => {
+        this.sseReconnectDelayMs = 2000;
+      });
+      es.addEventListener('state', (evt: Event) => {
+        try {
+          const data = JSON.parse((evt as MessageEvent).data || '{}');
+          const rev = Number(data?.revision || 0);
+          const epoch = Number(data?.cacheEpoch || 0);
+          if (this.lastSeenSyncRevision === 0) {
+            this.lastSeenSyncRevision = rev;
+            this.lastSeenCacheEpoch = epoch;
+          } else {
+            this.handleIncomingSyncSignal(data, false);
+          }
+        } catch {
+          // Ignore malformed SSE state event
         }
       });
+      es.addEventListener('sync', (evt: Event) => {
+        try {
+          const data = JSON.parse((evt as MessageEvent).data || '{}');
+          this.handleIncomingSyncSignal(data, false);
+        } catch {
+          this.handleIncomingSyncSignal(null, true);
+        }
+      });
+      es.onerror = () => {
+        if (es.readyState === EventSource.CLOSED) {
+          if (this.syncEventSource === es) {
+            this.syncEventSource = null;
+          }
+          this.scheduleSseReconnect();
+        }
+      };
+    } catch {
+      this.scheduleSseReconnect();
+    }
+  }
+
+  private setupLiveSyncListeners() {
+    if (typeof window === 'undefined') return;
+    this.connectSyncEventSource();
+
+    try {
+      if (typeof BroadcastChannel !== 'undefined') {
+        this.syncBroadcastChannel = new BroadcastChannel('cbt_osn_sync');
+        this.syncBroadcastChannel.onmessage = () => {
+          this.handleIncomingSyncSignal(null, true);
+        };
+      }
+    } catch {
+      // BroadcastChannel optional
     }
   }
 
@@ -1078,6 +1278,34 @@ export class App implements OnInit, OnDestroy {
     if (this.examIntervalId) clearInterval(this.examIntervalId);
     if (this.scheduleCountdownIntervalId) clearInterval(this.scheduleCountdownIntervalId);
     if (this.adminAutoSyncIntervalId) clearInterval(this.adminAutoSyncIntervalId);
+    if (this.sseReconnectTimer) {
+      clearTimeout(this.sseReconnectTimer);
+      this.sseReconnectTimer = null;
+    }
+    if (this.syncEventSource) {
+      this.syncEventSource.close();
+      this.syncEventSource = null;
+    }
+    if (this.syncBroadcastChannel) {
+      this.syncBroadcastChannel.close();
+      this.syncBroadcastChannel = null;
+    }
+    if (typeof window !== 'undefined' && this.windowFocusHandler) {
+      window.removeEventListener('focus', this.windowFocusHandler);
+      this.windowFocusHandler = null;
+    }
+    if (typeof window !== 'undefined' && this.onlineHandler) {
+      window.removeEventListener('online', this.onlineHandler);
+      this.onlineHandler = null;
+    }
+    if (typeof window !== 'undefined' && this.offlineHandler) {
+      window.removeEventListener('offline', this.offlineHandler);
+      this.offlineHandler = null;
+    }
+    if (typeof document !== 'undefined' && this.visibilityChangeHandler) {
+      document.removeEventListener('visibilitychange', this.visibilityChangeHandler);
+      this.visibilityChangeHandler = null;
+    }
     this.stopQuestionSpeech();
   }
 
@@ -1190,6 +1418,7 @@ export class App implements OnInit, OnDestroy {
   }
 
   submitSchoolRegister() {
+    if (this.isSubmittingSchoolReg()) return;
     if (this.schoolRegForm.invalid) {
       alert('Mohon lengkapi identitas perwakilan sekolah (Nama Sekolah, PIC Guru, No. WhatsApp, Email)!');
       return;
@@ -1227,12 +1456,15 @@ export class App implements OnInit, OnDestroy {
       siswaList
     };
 
+    this.isSubmittingSchoolReg.set(true);
     this.cbtService.registerSchoolBatch(payload).subscribe({
       next: res => {
+        this.isSubmittingSchoolReg.set(false);
         if (res.status === 'success') {
           this.registeredCards.set(res.cards || []);
           this.showBatchCardsModal.set(true);
           this.showSchoolRegisterModal.set(false);
+          this.broadcastSyncEvent('peserta_sekolah_mendaftar');
           this.metaPixelService.trackCompleteRegistration({
             content_name: 'Pendaftaran Kolektif Sekolah OSN',
             sekolah: payload.namaSekolah,
@@ -1248,12 +1480,14 @@ export class App implements OnInit, OnDestroy {
         }
       },
       error: err => {
+        this.isSubmittingSchoolReg.set(false);
         alert('Terjadi kesalahan koneksi server: ' + err.message);
       }
     });
   }
 
   handleBatchRegistration() {
+    if (this.isSubmittingRegistration()) return;
     if (this.batchRegWaliForm.invalid) {
       this.portalAlert.set({ text: 'Mohon lengkapi seluruh data Wali/Orang Tua!', isError: true });
       return;
@@ -1305,8 +1539,10 @@ export class App implements OnInit, OnDestroy {
       anakList
     };
 
+    this.isSubmittingRegistration.set(true);
     this.cbtService.registerBatch(payload).subscribe({
       next: res => {
+        this.isSubmittingRegistration.set(false);
         if (res.status === 'success') {
           this.registeredCards.set(res.cards || []);
           this.showBatchCardsModal.set(true);
@@ -1314,6 +1550,7 @@ export class App implements OnInit, OnDestroy {
           this.batchAnakFormArray.clear();
           this.addAnakBlock();
           this.portalAlert.set({ text: res.message, isError: false });
+          this.broadcastSyncEvent('peserta_mendaftar');
 
           // 2. Meta Pixel: Peristiwa Menyelesaikan Pendaftaran (CompleteRegistration)
           this.metaPixelService.trackCompleteRegistration({
@@ -1327,6 +1564,7 @@ export class App implements OnInit, OnDestroy {
         }
       },
       error: err => {
+        this.isSubmittingRegistration.set(false);
         this.portalAlert.set({ text: 'Gagal menghubungkan ke server: ' + err.message, isError: true });
       }
     });
@@ -1459,12 +1697,27 @@ export class App implements OnInit, OnDestroy {
     return `cbt_exam_session_${student.tokenAkses}_${stage}_${mapel}_${kat}`;
   }
 
+  private createSubmissionUuid(): string {
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+        return `SUB-${crypto.randomUUID()}`;
+      }
+    } catch {
+      // ignore randomUUID unavailable
+    }
+    return `SUB-${Date.now()}-${Math.random().toString(36).slice(2, 10).toUpperCase()}`;
+  }
+
   private saveExamSessionToStorage() {
     try {
       const stu = this.currentStudent();
       if (!stu || typeof window === 'undefined' || !window.localStorage) return;
+      if (!this.currentExamSubmissionId) {
+        this.currentExamSubmissionId = this.createSubmissionUuid();
+      }
       const key = this.getExamSessionStorageKey(stu);
       const payload = {
+        submissionId: this.currentExamSubmissionId,
         questionIds: this.examQuestions().map(q => q.idSoal),
         studentAnswers: this.studentAnswers(),
         currentQuestionIndex: this.currentQuestionIndex(),
@@ -1488,18 +1741,87 @@ export class App implements OnInit, OnDestroy {
     }
   }
 
+  private loadPendingExamSubmissionFromStorage() {
+    try {
+      if (typeof window === 'undefined' || !window.localStorage) return;
+      const raw = localStorage.getItem(this.PENDING_EXAM_SUBMIT_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && parsed.student) {
+        this.pendingExamSubmitPayload.set(parsed);
+      }
+    } catch {
+      // Ignore corrupt pending submission
+    }
+  }
+
+  private savePendingExamSubmission(payload: any) {
+    this.pendingExamSubmitPayload.set(payload);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        localStorage.setItem(this.PENDING_EXAM_SUBMIT_KEY, JSON.stringify(payload));
+      }
+    } catch {
+      // Ignore storage quota issues
+    }
+  }
+
+  private clearPendingExamSubmission() {
+    this.pendingExamSubmitPayload.set(null);
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        localStorage.removeItem(this.PENDING_EXAM_SUBMIT_KEY);
+      }
+    } catch {
+      // Ignore storage issues
+    }
+  }
+
+  flushPendingExamSubmission(silent = false) {
+    const pending = this.pendingExamSubmitPayload();
+    if (!pending || this.isSubmittingExam()) return;
+    this.isSubmittingExam.set(true);
+    this.cbtService.submitExam(pending).subscribe({
+      next: res => {
+        this.isSubmittingExam.set(false);
+        if (res?.status === 'success') {
+          this.clearPendingExamSubmission();
+          this.clearExamSessionStorage();
+          this.examActive.set(false);
+          this.showConfirmSubmitModal.set(false);
+          this.lastReceipt.set(res.receipt);
+          if (Array.isArray(res.receipt?.closingBonuses)) {
+            this.currentClosingBonuses.set(res.receipt.closingBonuses);
+          }
+          if (this.activeScreen() === 'EXAM' || !silent) {
+            this.showResultModal.set(true);
+          }
+          this.broadcastSyncEvent('ujian_selesai');
+          this.showToast('Jawaban ujian tertunda berhasil disinkronkan ke server!', false);
+        }
+      },
+      error: () => {
+        this.isSubmittingExam.set(false);
+      }
+    });
+  }
+
   startStudentExam(student: Student) {
     const sessionKey = this.getExamSessionStorageKey(student);
     let savedQuestionIds: string[] | undefined;
     let savedAnswers: Record<string, any> = {};
     let savedRemainingSec: number | null = null;
     let savedQIndex = 0;
+    let savedSubmissionId = '';
 
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         const raw = localStorage.getItem(sessionKey);
         if (raw) {
           const parsed = JSON.parse(raw);
+          if (typeof parsed.submissionId === 'string' && parsed.submissionId.trim()) {
+            savedSubmissionId = parsed.submissionId.trim();
+          }
           if (Array.isArray(parsed.questionIds) && parsed.questionIds.length === 20) {
             savedQuestionIds = parsed.questionIds;
             if (parsed.studentAnswers) savedAnswers = parsed.studentAnswers;
@@ -1513,6 +1835,8 @@ export class App implements OnInit, OnDestroy {
     } catch (e) {
       console.debug('Exam session load skipped', e);
     }
+
+    this.currentExamSubmissionId = savedSubmissionId || this.createSubmissionUuid();
 
     this.cbtService
       .getQuestionsForStudent({
@@ -1630,109 +1954,194 @@ export class App implements OnInit, OnDestroy {
     const voices = window.speechSynthesis.getVoices();
     if (!voices || voices.length === 0) return null;
 
+    const pickByKeywords = (pool: SpeechSynthesisVoice[], keywords: string[]): SpeechSynthesisVoice | null => {
+      for (const kw of keywords) {
+        const localMatch = pool.find(v => v.localService && v.name.toLowerCase().includes(kw));
+        if (localMatch) return localMatch;
+        const anyMatch = pool.find(v => v.name.toLowerCase().includes(kw));
+        if (anyMatch) return anyMatch;
+      }
+      return pool.find(v => v.localService) || pool[0] || null;
+    };
+
     if (lang === 'en') {
       const enVoices = voices.filter(v => {
         const l = (v.lang || '').toLowerCase();
         return l.startsWith('en') || l.includes('en-us') || l.includes('en-gb');
       });
-
-      // Kata kunci nama suara wanita bahasa Inggris
       const femaleKeywords = [
-        'female', 'samantha', 'victoria', 'karen', 'serena', 'zira', 'jenny', 'aria',
-        'natasha', 'ava', 'allison', 'stephanie', 'susan', 'catherine', 'hazel',
-        'google us english', 'google uk english female'
+        'google us english', 'google uk english female', 'samantha', 'victoria', 'karen',
+        'serena', 'zira', 'jenny', 'aria', 'natasha', 'ava', 'allison', 'stephanie',
+        'susan', 'catherine', 'hazel', 'female', 'natural'
       ];
+      return pickByKeywords(enVoices, femaleKeywords) || enVoices.find(v => v.lang.includes('US')) || enVoices[0] || null;
+    }
 
-      for (const kw of femaleKeywords) {
-        const found = enVoices.find(v => v.name.toLowerCase().includes(kw));
-        if (found) return found;
+    const idVoices = voices.filter(v => {
+      const l = (v.lang || '').toLowerCase();
+      return l.startsWith('id') || l.includes('indonesia');
+    });
+    const idFemaleKeywords = [
+      'gadis', 'damayanti', 'siti', 'lestari', 'putri', 'wanda', 'google bahasa indonesia',
+      'indonesian female', 'female', 'wanita', 'natural'
+    ];
+    return pickByKeywords(idVoices, idFemaleKeywords);
+  }
+
+  isEnglishSubject(mataPelajaran?: string | null): boolean {
+    return isEnglishQuestion(mataPelajaran);
+  }
+
+  // Poin 2: Text-To-Speech (TTS) Stabil dengan Chunking, Sanitasi Teks & Fallback Otomatis
+  playQuestionSpeech(q: Question | null, nomor: number) {
+    if (!q || typeof window === 'undefined') return;
+
+    if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
+      this.showToast(
+        'Browser ini belum mendukung fitur audio soal. Disarankan menggunakan Google Chrome atau Safari versi terbaru.',
+        true
+      );
+      return;
+    }
+
+    const built = buildQuestionSpeechChunks(q, nomor, 180);
+    if (!built.chunks.length) {
+      this.showToast('Teks soal kosong sehingga audio tidak dapat dibacakan.', true);
+      return;
+    }
+
+    const synth = window.speechSynthesis;
+    const wasBusy = Boolean(synth.speaking || synth.pending);
+
+    this.stopQuestionSpeech();
+    const sessionId = this.speechSessionId;
+    this.speakingQuestionId.set(q.idSoal);
+
+    const startSpeaking = () => {
+      if (sessionId !== this.speechSessionId) return;
+
+      const preferredVoice = this.getBestFemaleVoice(built.isEnglish ? 'en' : 'id');
+
+      try {
+        if (synth.paused) synth.resume();
+      } catch {
+        // Abaikan jika browser tidak mengizinkan resume sebelum speak
       }
-      return enVoices.find(v => v.lang.includes('US')) || enVoices[0] || null;
+
+      // Watchdog ringan mencegah bug Chromium pause otomatis pada bacaan panjang
+      this.speechKeepAliveTimer = setInterval(() => {
+        if (sessionId !== this.speechSessionId) {
+          this.clearSpeechTimers();
+          return;
+        }
+        try {
+          if (synth.paused) synth.resume();
+        } catch {
+          // Abaikan
+        }
+      }, 8000);
+
+      const speakChunk = (chunkIndex: number, usePreferredVoice: boolean) => {
+        if (sessionId !== this.speechSessionId) return;
+        if (chunkIndex >= built.chunks.length) {
+          this.stopQuestionSpeech();
+          return;
+        }
+
+        const chunkText = built.chunks[chunkIndex];
+        const utterance = new SpeechSynthesisUtterance(chunkText);
+        utterance.lang = built.lang;
+        utterance.rate = built.rate;
+        utterance.pitch = built.pitch;
+        utterance.volume = 1;
+
+        if (usePreferredVoice && preferredVoice) {
+          utterance.voice = preferredVoice;
+        }
+
+        this.activeSpeechUtterance = utterance;
+
+        utterance.onstart = () => {
+          if (sessionId === this.speechSessionId) {
+            this.speakingQuestionId.set(q.idSoal);
+          }
+        };
+
+        utterance.onend = () => {
+          if (sessionId !== this.speechSessionId) return;
+          speakChunk(chunkIndex + 1, usePreferredVoice);
+        };
+
+        utterance.onerror = (ev: SpeechSynthesisErrorEvent) => {
+          if (sessionId !== this.speechSessionId) return;
+          const errCode = ev?.error || '';
+          if (errCode === 'canceled' || errCode === 'interrupted') {
+            return;
+          }
+          // Jika suara khusus gagal di perangkat pengguna, coba ulang 1x dengan suara default browser
+          if (usePreferredVoice && preferredVoice) {
+            speakChunk(chunkIndex, false);
+            return;
+          }
+          this.stopQuestionSpeech();
+          const msg = getSpeechErrorMessage(errCode);
+          if (msg) {
+            this.showToast(msg, true);
+          }
+        };
+
+        try {
+          synth.speak(utterance);
+          if (synth.paused) synth.resume();
+        } catch (err: any) {
+          if (usePreferredVoice && preferredVoice) {
+            speakChunk(chunkIndex, false);
+            return;
+          }
+          this.stopQuestionSpeech();
+          this.showToast(
+            'Gagal memutar audio soal: ' + (err?.message || 'Coba buka ujian di Google Chrome atau Safari.'),
+            true
+          );
+        }
+      };
+
+      speakChunk(0, Boolean(preferredVoice));
+    };
+
+    // Jika sedang memutar suara lain, beri jeda singkat setelah cancel() agar Chrome/Safari tidak membuang utterance baru.
+    // Jika kondisi diam (klik pertama), panggil sinkron di dalam event klik agar izin suara iOS/Android tidak diblokir.
+    if (wasBusy) {
+      this.speechStartTimer = setTimeout(() => {
+        this.speechStartTimer = null;
+        startSpeaking();
+      }, 90);
     } else {
-      // Bahasa Indonesia
-      const idVoices = voices.filter(v => {
-        const l = (v.lang || '').toLowerCase();
-        return l.startsWith('id') || l.includes('indonesia');
-      });
-
-      // Kata kunci nama suara wanita bahasa Indonesia (Gadis, Damayanti, Siti, Wanda, dll)
-      const idFemaleKeywords = [
-        'gadis', 'siti', 'damayanti', 'lestari', 'putri', 'wanda', 'female', 'wanita',
-        'google bahasa indonesia', 'indonesian female', 'natural'
-      ];
-
-      for (const kw of idFemaleKeywords) {
-        const found = idVoices.find(v => v.name.toLowerCase().includes(kw));
-        if (found) return found;
-      }
-      return idVoices[0] || null;
+      startSpeaking();
     }
   }
 
-  // Poin 2: Text-To-Speech (TTS) Suara Wanita Jernih & Intonasi Khusus Bahasa Inggris
-  playQuestionSpeech(q: Question | null, nomor: number) {
-    if (!q || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-
-    window.speechSynthesis.cancel();
-
-    const subject = (q.mataPelajaran || '').toLowerCase();
-    const isEnglish = subject.includes('inggris') || subject.includes('english');
-
-    let text = '';
-    let speechLang = 'id-ID';
-    let targetSpeed = 1.02; // Kecepatan suara dinaikkan agar lebih gesit dan tidak lambat/menyeret
-    let targetPitch = 1.08; // Intonasi wanita jernih dan ramah
-
-    if (isEnglish) {
-      speechLang = 'en-US';
-      targetSpeed = 1.0; // Kecepatan natural native English
-      targetPitch = 1.02; // Intonasi natural percakapan Inggris (tidak kaku/aneh)
-
-      text = `Question number ${nomor}. `;
-      if (q.teksStimulus && q.teksStimulus.trim()) {
-        text += `Reading passage: ${q.teksStimulus.trim()}. `;
-      }
-      text += `Question: ${q.teksSoal.trim()}. `;
-      text += `Option A: ${q.pilihanA || '-'}. `;
-      text += `Option B: ${q.pilihanB || '-'}. `;
-      text += `Option C: ${q.pilihanC || '-'}. `;
-      text += `Option D: ${q.pilihanD || '-'}.`;
-    } else {
-      speechLang = 'id-ID';
-      targetSpeed = 1.05; // Kecepatan dinaikkan sesuai permintaan
-      targetPitch = 1.08; // Nada wanita cerah dan jelas
-
-      text = `Soal nomor ${nomor}. `;
-      if (q.teksStimulus && q.teksStimulus.trim()) {
-        text += `Stimulus bacaan: ${q.teksStimulus.trim()}. `;
-      }
-      text += `Pertanyaan: ${q.teksSoal.trim()}. `;
-      text += `Pilihan A: ${q.pilihanA || '-'}. `;
-      text += `Pilihan B: ${q.pilihanB || '-'}. `;
-      text += `Pilihan C: ${q.pilihanC || '-'}. `;
-      text += `Pilihan D: ${q.pilihanD || '-'}.`;
+  private clearSpeechTimers() {
+    if (this.speechStartTimer) {
+      clearTimeout(this.speechStartTimer);
+      this.speechStartTimer = null;
     }
-
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.lang = speechLang;
-    utterance.rate = targetSpeed;
-    utterance.pitch = targetPitch;
-
-    const femaleVoice = this.getBestFemaleVoice(isEnglish ? 'en' : 'id');
-    if (femaleVoice) {
-      utterance.voice = femaleVoice;
+    if (this.speechKeepAliveTimer) {
+      clearInterval(this.speechKeepAliveTimer);
+      this.speechKeepAliveTimer = null;
     }
-
-    utterance.onstart = () => this.speakingQuestionId.set(q.idSoal);
-    utterance.onend = () => this.speakingQuestionId.set(null);
-    utterance.onerror = () => this.speakingQuestionId.set(null);
-
-    window.speechSynthesis.speak(utterance);
   }
 
   stopQuestionSpeech() {
+    this.speechSessionId += 1;
+    this.clearSpeechTimers();
+    this.activeSpeechUtterance = null;
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Abaikan error pembatalan
+      }
     }
     this.speakingQuestionId.set(null);
   }
@@ -1754,35 +2163,64 @@ export class App implements OnInit, OnDestroy {
   }
 
   executeFinalSubmit() {
+    if (this.isSubmittingExam()) return;
     this.stopQuestionSpeech();
     if (this.examIntervalId) clearInterval(this.examIntervalId);
-    this.examActive.set(false);
-    this.showConfirmSubmitModal.set(false);
-    this.clearExamSessionStorage();
 
     const elapsedSec = Math.max(1, this.initialExamSeconds() - this.examTimerSeconds());
     const stu = this.currentStudent();
+    if (!stu) {
+      this.showToast('Sesi peserta tidak ditemukan. Silakan login kembali.', true);
+      return;
+    }
+
+    if (!this.currentExamSubmissionId) {
+      this.currentExamSubmissionId = this.createSubmissionUuid();
+    }
+
+    const payload = {
+      student: stu,
+      answers: this.studentAnswers(),
+      waktuPengerjaanDetik: elapsedSec,
+      pelanggaranTab: this.violationCount(),
+      questionIds: this.examQuestions().map(q => q.idSoal),
+      clientSubmissionId: this.currentExamSubmissionId
+    };
+
+    // Simpan cadangan pengiriman di localStorage sebelum mengirim agar tahan putus jaringan
+    this.savePendingExamSubmission(payload);
+    this.isSubmittingExam.set(true);
 
     this.cbtService
-      .submitExam({
-        student: stu,
-        answers: this.studentAnswers(),
-        waktuPengerjaanDetik: elapsedSec,
-        pelanggaranTab: this.violationCount(),
-        questionIds: this.examQuestions().map(q => q.idSoal)
-      })
+      .submitExam(payload)
       .subscribe({
         next: res => {
-          if (res.status === 'success') {
+          this.isSubmittingExam.set(false);
+          if (res?.status === 'success') {
+            this.clearPendingExamSubmission();
+            this.clearExamSessionStorage();
+            this.examActive.set(false);
+            this.showConfirmSubmitModal.set(false);
             this.lastReceipt.set(res.receipt);
             if (Array.isArray(res.receipt?.closingBonuses)) {
               this.currentClosingBonuses.set(res.receipt.closingBonuses);
             }
             this.showResultModal.set(true);
+            this.broadcastSyncEvent('ujian_selesai');
+          } else {
+            this.showConfirmSubmitModal.set(true);
+            this.showToast(res?.message || 'Gagal menyimpan jawaban ke server. Silakan coba kirim ulang.', true);
           }
         },
         error: err => {
-          this.showToast('Gagal mengirimkan jawaban: ' + err.message, true);
+          this.isSubmittingExam.set(false);
+          this.showConfirmSubmitModal.set(true);
+          this.showToast(
+            'Koneksi terganggu saat mengirim jawaban (' +
+              (err?.message || 'Offline') +
+              '). Jawaban Anda tetap aman tersimpan di perangkat — silakan klik Kirim Sekarang lagi.',
+            true
+          );
         }
       });
   }
@@ -1793,6 +2231,7 @@ export class App implements OnInit, OnDestroy {
     this.examActive.set(false);
     this.showResultModal.set(false);
     this.clearExamSessionStorage();
+    this.currentExamSubmissionId = '';
     this.activeScreen.set('PORTAL');
     this.switchLoginRole('SISWA');
   }
@@ -2279,14 +2718,14 @@ export class App implements OnInit, OnDestroy {
     this.publicSearchKeyword.set('');
     this.publicFilterJenjang.set('ALL');
     this.publicFilterMapel.set('ALL');
-    this.cbtService.getAdminData().subscribe({
+    this.cbtService.getPublicWinners().subscribe({
       next: d => {
-        if (d && d.status === 'success') {
-          this.adminResults.set(d.results || []);
-          if (Array.isArray(d.students)) {
-            this.adminStudents.set(d.students);
-          }
+        if (d && d.status === 'success' && Array.isArray(d.winners)) {
+          this.publicWinners.set(d.winners);
         }
+      },
+      error: () => {
+        this.publicWinners.set([]);
       }
     });
     this.showPublicWinnersModal.set(true);
@@ -2348,6 +2787,7 @@ export class App implements OnInit, OnDestroy {
 
   closeBackupModal() {
     this.showBackupModal.set(false);
+    this.flushPendingSyncRefresh();
   }
 
   downloadFullBackupJson() {
@@ -2516,7 +2956,7 @@ export class App implements OnInit, OnDestroy {
     const reader = new FileReader();
     reader.onload = e => {
       input.value = '';
-      const text = String(e.target?.result ?? '');
+      const text = String(e.target?.result ?? '').replace(/^\uFEFF/, '');
       const validated = parseAndValidateBackupPayload(text);
 
       if (!validated.ok) {
@@ -2555,7 +2995,7 @@ export class App implements OnInit, OnDestroy {
           },
         ],
         warningNote:
-          'PERHATIAN: Pemulihan akan menggantikan data saat ini dengan isi file backup. Sistem otomatis menyimpan salinan pengaman sebelum menimpa data.',
+          'PERHATIAN: Pemulihan akan menggantikan data saat ini dengan isi file backup. Sistem otomatis memvalidasi dan menyiapkan rollback aman jika proses gagal.',
         confirmButtonText: 'Ya, Pulihkan Database Sekarang',
         onConfirm: () => {
           this.deleteConfirmModal.set(null);
@@ -2568,6 +3008,8 @@ export class App implements OnInit, OnDestroy {
                 this.backupStatusBanner.set({ type: 'success', message: msg });
                 this.showToast(msg, false);
                 this.loadAdminData();
+                this.refreshPublicWinnersSilent();
+                this.broadcastSyncEvent('restore_backup');
               } else {
                 const msg = 'Gagal restore: ' + (res?.message || 'Terjadi kesalahan saat memulihkan data.');
                 this.backupStatusBanner.set({ type: 'error', message: msg });
@@ -2593,6 +3035,61 @@ export class App implements OnInit, OnDestroy {
       this.showToast(msg, true);
     };
     reader.readAsText(file);
+  }
+
+  triggerPurgeParticipantsAndCache() {
+    if (this.isPurgingParticipants() || this.isRestoringBackup()) return;
+    this.deleteConfirmModal.set({
+      title: 'Hapus Semua Peserta & Cache',
+      subtitle: 'Tindakan ini akan membersihkan cache, data peserta, dan hasil ujian secara permanen.',
+      badge: 'HAPUS PESERTA & CACHE',
+      itemDetails: [
+        { label: 'Peserta Terdaftar', value: `${this.adminStudents().length} peserta akan dihapus` },
+        { label: 'Hasil Pengerjaan Ujian', value: `${this.adminResults().length} data nilai akan dihapus` },
+        { label: 'Cache Sistem', value: 'Seluruh cache aplikasi & preview akan dikosongkan' },
+        { label: 'Bank Soal CBT', value: `${this.adminQuestions().length} butir soal TETAP AMAN (tidak dihapus)` },
+      ],
+      warningNote:
+        'PERHATIAN: Setelah dihapus, data peserta dan hasil ujian menjadi kosong sampai ada pendaftaran baru atau pemulihan dari file backup.',
+      confirmButtonText: 'Ya, Hapus Peserta & Cache',
+      onConfirm: () => {
+        this.deleteConfirmModal.set(null);
+        this.isPurgingParticipants.set(true);
+        this.backupStatusBanner.set(null);
+        this.cbtService.purgeParticipantsAndCache().subscribe({
+          next: res => {
+            this.isPurgingParticipants.set(false);
+            if (res?.status === 'success') {
+              const msg =
+                res.message ||
+                'Seluruh cache, data peserta, dan hasil ujian berhasil dihapus. Bank soal tetap aman.';
+              this.adminStudents.set([]);
+              this.adminResults.set([]);
+              this.publicWinners.set([]);
+              this.selectedStudentIds.set([]);
+              this.selectedStudentTokens.set([]);
+              this.selectedStudentRows.set([]);
+              this.backupStatusBanner.set({ type: 'success', message: msg });
+              this.showToast(msg, false);
+              this.loadAdminData();
+              this.broadcastSyncEvent('purge_participants');
+            } else {
+              const msg = res?.message || 'Gagal menghapus data peserta dan cache.';
+              this.backupStatusBanner.set({ type: 'error', message: msg });
+              this.showToast(msg, true);
+            }
+          },
+          error: err => {
+            this.isPurgingParticipants.set(false);
+            const msg =
+              'Gagal menghapus: ' +
+              (err?.error?.message || err?.message || 'Koneksi ke server gagal.');
+            this.backupStatusBanner.set({ type: 'error', message: msg });
+            this.showToast(msg, true);
+          }
+        });
+      }
+    });
   }
 
   // Poin 4: AI Stimulus Image Generator Multi-Provider
@@ -2678,9 +3175,6 @@ export class App implements OnInit, OnDestroy {
     this.activeAdminTab.set(tab);
     if (this.activeScreen() === 'ADMIN') {
       this.silentAdminSync();
-      if (tab === 'KB_WA_CS') {
-        this.loadKnowledgeBaseMeta();
-      }
     }
   }
 
@@ -2694,9 +3188,18 @@ export class App implements OnInit, OnDestroy {
   }
 
   logoutAdmin() {
-    this.cbtService.clearAdminSessionToken();
-    this.activeScreen.set('PORTAL');
-    this.switchLoginRole('SISWA');
+    this.cbtService.logoutAdmin().subscribe({
+      next: () => {
+        this.cbtService.clearAdminSessionToken();
+        this.activeScreen.set('PORTAL');
+        this.switchLoginRole('SISWA');
+      },
+      error: () => {
+        this.cbtService.clearAdminSessionToken();
+        this.activeScreen.set('PORTAL');
+        this.switchLoginRole('SISWA');
+      }
+    });
   }
 
   // -------------------------------------------------------------
@@ -2750,6 +3253,7 @@ export class App implements OnInit, OnDestroy {
     if (this.editResultSaving()) return;
     this.editResultError.set('');
     this.showEditResultModal.set(false);
+    this.flushPendingSyncRefresh();
   }
 
   onEditBenarInput(val: string | number) {
@@ -2853,9 +3357,9 @@ export class App implements OnInit, OnDestroy {
           if (updatedRow) {
             this.adminResults.update(list =>
               list.map(item => {
-                const isMatch =
-                  (targetIdHasil && item.idHasil === targetIdHasil) ||
-                  (targetRowIndex > 0 && item.rowIndex === targetRowIndex);
+                const isMatch = targetIdHasil
+                  ? item.idHasil === targetIdHasil
+                  : targetRowIndex > 0 && item.rowIndex === targetRowIndex;
                 return isMatch ? { ...item, ...updatedRow } : item;
               })
             );
@@ -4257,6 +4761,10 @@ export class App implements OnInit, OnDestroy {
   }
 
   openEditStudent(s: Student) {
+    const cleanKategori = String(s.kategoriKelas || 'KATEGORI B (SD/MI)').trim();
+    this.editStudentExtraKategori.set(
+      this.editResultKategoriOptions.includes(cleanKategori) ? '' : cleanKategori
+    );
     this.editStudentForm.patchValue({
       idSiswa: s.idSiswa,
       tokenAkses: s.tokenAkses,
@@ -4268,7 +4776,7 @@ export class App implements OnInit, OnDestroy {
       alamat: s.alamat || '',
       kota: s.kota || '',
       noWa: s.noWa || '',
-      kategoriKelas: s.kategoriKelas,
+      kategoriKelas: cleanKategori,
       pilihanMapel: s.pilihanMapel
     });
     this.showEditStudentModal.set(true);
@@ -4276,6 +4784,7 @@ export class App implements OnInit, OnDestroy {
 
   closeEditStudentModal() {
     this.showEditStudentModal.set(false);
+    this.flushPendingSyncRefresh();
   }
 
   saveEditStudent() {
@@ -4334,6 +4843,7 @@ export class App implements OnInit, OnDestroy {
 
   closeEditQuestionModal() {
     this.showEditQuestionModal.set(false);
+    this.flushPendingSyncRefresh();
   }
 
   saveEditQuestion() {
@@ -5025,6 +5535,8 @@ export class App implements OnInit, OnDestroy {
           next: res => {
             this.showToast(res.message, false);
             this.loadAdminData();
+            this.refreshPublicWinnersSilent();
+            this.broadcastSyncEvent('reset_database');
           },
           error: err => this.showToast('Gagal reset database: ' + err.message, true)
         });
@@ -5246,9 +5758,9 @@ export class App implements OnInit, OnDestroy {
     this.downloadCertificateForStudent(s, s.jenisUjian || 'Babak Final');
   }
 
-  buildExportRows(): any[] {
+  buildExportRows(): EnrichedRekapExportRow[] {
     const boost = Number(this.dataBoosterCount()) || 0;
-    const real = [...this.filteredRekapList()];
+    const baseResults: ExamResult[] = [...this.filteredRekapList()];
     const fn = ['ADITYA', 'NAUFAL', 'ZAHRA', 'AISYAH', 'RAFAEL', 'KEVIN', 'NADIA', 'FARHAN', 'SYIFA', 'BAGAS', 'KIRANA', 'DEVAN'];
     const ln = ['PRATAMA', 'SAPUTRA', 'RAMADHANI', 'WULANDARI', 'HIDAYAT', 'KUSUMA', 'AZZAHRA', 'WIJAYA', 'SANTOSO'];
     const sc = [
@@ -5258,30 +5770,40 @@ export class App implements OnInit, OnDestroy {
       { s: 'MIN 1 Malang', k: 'MALANG' },
       { s: 'SMPN 5 Yogyakarta', k: 'YOGYAKARTA' }
     ];
-    const scores = [95, 90, 85, 85, 80, 80, 75, 70];
+    const correctPool = [19, 18, 17, 17, 16, 16, 15, 14];
+    const activeStage = this.rekapSegment() === 'ALL' ? 'Babak Penyisihan' : this.rekapSegment();
+    const activeMapel = this.rekapFilterMapel() === 'ALL' ? 'Matematika' : this.rekapFilterMapel();
+    const activeKat = this.rekapFilterKategori() === 'ALL' ? 'KATEGORI B (SD/MI)' : this.rekapFilterKategori();
+    const baseNowMs = Date.now();
 
     for (let i = 0; i < boost; i++) {
       const school = sc[i % sc.length];
-      real.push({
+      const totalBenar = correctPool[i % correctPool.length];
+      const totalSalah = 20 - totalBenar;
+      const nilaiAkhir = Math.round((totalBenar / 20) * 100);
+      const durationSec = Math.min(1170, 540 + ((i * 29) % 580));
+      const simTimestamp = new Date(baseNowMs - (i + 1) * 3_600_000).toISOString();
+      baseResults.push({
         idHasil: `SIM-${1000 + i}`,
-        rowIndex: real.length + 2,
-        timestamp: '2026-10-21 16:30:00',
-        tokenAkses: `OSN-SIM${String(i).padStart(3, '0')}`,
+        rowIndex: baseResults.length + 2,
+        timestamp: simTimestamp,
+        tokenAkses: `OSN-SIM${String(i + 1).padStart(3, '0')}`,
         namaAnak: `${fn[i % fn.length]} ${ln[(i * 3 + 1) % ln.length]}`,
         namaSekolah: school.s,
         kota: school.k,
-        kategoriKelas: 'KATEGORI B (SD/MI)',
-        jenisUjian: this.rekapSegment() === 'ALL' ? 'Babak Penyisihan' : this.rekapSegment(),
-        mataPelajaran: 'Matematika',
-        nilaiAkhir: scores[i % scores.length],
-        totalBenar: Math.floor((scores[i % scores.length] / 100) * 20),
-        totalSalah: 20 - Math.floor((scores[i % scores.length] / 100) * 20),
-        waktuDetik: 720 + ((i * 23) % 400),
-        pelanggaranTab: 0
+        kategoriKelas: activeKat,
+        jenisUjian: activeStage,
+        mataPelajaran: activeMapel,
+        nilaiAkhir,
+        totalBenar,
+        totalSalah,
+        waktuDetik: durationSec,
+        pelanggaranTab: 0,
+        statusTiketFinal: 'TERKUNCI'
       });
     }
 
-    return real.sort((a, b) => b.nilaiAkhir - a.nilaiAkhir);
+    return buildEnrichedRekapExportRows(baseResults, this.adminStudents());
   }
 
   // -------------------------------------------------------------
@@ -5366,12 +5888,20 @@ export class App implements OnInit, OnDestroy {
     });
   }
 
-  async loadBase64Image(src: string): Promise<string> {
+  async loadBase64Image(src: string, timeoutMs = 4500): Promise<string> {
     return new Promise((resolve) => {
       if (typeof window === 'undefined' || !src) {
         resolve('');
         return;
       }
+      let settled = false;
+      const done = (val: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => done(''), timeoutMs);
       const img = new Image();
       img.crossOrigin = 'Anonymous';
       img.onload = () => {
@@ -5382,15 +5912,15 @@ export class App implements OnInit, OnDestroy {
           const ctx = canvas.getContext('2d');
           if (ctx) {
             ctx.drawImage(img, 0, 0);
-            resolve(canvas.toDataURL('image/png'));
+            done(canvas.toDataURL('image/png'));
           } else {
-            resolve('');
+            done('');
           }
         } catch {
-          resolve('');
+          done('');
         }
       };
-      img.onerror = () => resolve('');
+      img.onerror = () => done('');
       img.src = src;
     });
   }
@@ -5597,7 +6127,7 @@ export class App implements OnInit, OnDestroy {
       pdf.setTextColor(15, 23, 42);
       pdf.text(`${maxScore} Poin`, b3x + 3, kpiY + 7.8);
 
-      // Box 4: Filter Info
+      // Box 4: Filter Info (Full text, no truncation)
       const b4x = b3x + kpiBoxWidth + 3;
       pdf.setFillColor(248, 250, 252);
       pdf.setDrawColor(226, 232, 240);
@@ -5606,43 +6136,29 @@ export class App implements OnInit, OnDestroy {
       pdf.setFont('helvetica', 'bold');
       pdf.setTextColor(71, 85, 105);
       pdf.text('FILTER MAPEL & KELAS', b4x + 3, kpiY + 3.5);
-      pdf.setFontSize(7.5);
+      pdf.setFontSize(6.2);
       pdf.setFont('helvetica', 'normal');
       pdf.setTextColor(15, 23, 42);
-      pdf.text(`${mapelText.substring(0, 14)} | ${katText.substring(0, 12)}`, b4x + 3, kpiY + 7.8);
+      const filterLine = `${mapelText} | ${katText}`;
+      const wrappedFilter = pdf.splitTextToSize(filterLine, kpiBoxWidth - 6);
+      pdf.text(wrappedFilter.slice(0, 2), b4x + 3, kpiY + 6.4);
 
-      // Prepare table rows (Mengacu TOTAL_SOAL_TAMPIL = 20)
-      const tableData = rows.map((r, idx) => {
-        const rank = idx + 1;
-        const durasiMin = Math.floor(r.waktuDetik / 60);
-        const durasiSec = r.waktuDetik % 60;
-        const rekap = hitungRekapUjian(r.totalBenar);
-        const benarVal = rekap.benar;
-        const salahVal = rekap.salah;
-        return [
-          String(rank),
-          r.namaAnak.toUpperCase(),
-          `${r.namaSekolah}\n(${r.kota || 'INDONESIA'})`,
-          r.kategoriKelas,
-          `${r.jenisUjian}\n${r.mataPelajaran}`,
-          `${durasiMin}m ${durasiSec}d`,
-          `${benarVal}B / ${salahVal}S`,
-          String(r.nilaiAkhir)
-        ];
-      });
+      // Prepare detailed table rows (Total column width = 273mm exact)
+      const tableData = buildRekapPdfTableData(rows);
 
       // Generate AutoTable
       autoTable(pdf, {
         startY: 60.5,
         margin: { left: margin, right: margin, bottom: 20 },
-        head: [['Peringkat', 'Nama Peserta', 'Asal Sekolah & Kota', 'Kategori', 'Babak & Mapel', 'Waktu', 'Benar/Salah', 'Nilai']],
+        head: [['Rank', 'Token & Tgl Ujian (WIB)', 'Nama Peserta, NISN & Wali', 'Asal Sekolah & Kota', 'Kategori', 'Babak & Mapel', 'Durasi', 'B / S', 'Nilai & Status', 'Tiket']],
         body: tableData,
         theme: 'striped',
         styles: {
           font: 'helvetica',
-          fontSize: 7.5,
-          cellPadding: 2,
+          fontSize: 6.4,
+          cellPadding: 1.6,
           valign: 'middle',
+          overflow: 'linebreak',
           lineColor: [226, 232, 240],
           lineWidth: 0.1
         },
@@ -5651,17 +6167,19 @@ export class App implements OnInit, OnDestroy {
           textColor: [255, 255, 255],
           fontStyle: 'bold',
           halign: 'center',
-          fontSize: 8
+          fontSize: 6.8
         },
         columnStyles: {
-          0: { halign: 'center', cellWidth: 18, fontStyle: 'bold' },
-          1: { fontStyle: 'bold', cellWidth: 52 },
-          2: { cellWidth: 56 },
-          3: { cellWidth: 38 },
-          4: { cellWidth: 41 },
-          5: { halign: 'center', cellWidth: 22 },
-          6: { halign: 'center', cellWidth: 24 },
-          7: { halign: 'center', fontStyle: 'bold', cellWidth: 18, textColor: [30, 58, 138] }
+          0: { halign: 'center', cellWidth: 12, fontStyle: 'bold' },
+          1: { cellWidth: 33, fontSize: 6 },
+          2: { fontStyle: 'bold', cellWidth: 48 },
+          3: { cellWidth: 42 },
+          4: { cellWidth: 28 },
+          5: { cellWidth: 34 },
+          6: { halign: 'center', cellWidth: 18 },
+          7: { halign: 'center', cellWidth: 18, fontStyle: 'bold' },
+          8: { halign: 'center', fontStyle: 'bold', cellWidth: 26, textColor: [30, 58, 138] },
+          9: { halign: 'center', fontStyle: 'bold', cellWidth: 14 }
         },
         alternateRowStyles: {
           fillColor: [248, 250, 252]
@@ -5678,6 +6196,22 @@ export class App implements OnInit, OnDestroy {
             } else if (rankVal === 3) {
               data.cell.styles.fillColor = [255, 237, 213];
               data.cell.styles.textColor = [194, 65, 12];
+            }
+          } else if (data.section === 'body' && data.column.index === 8) {
+            const val = String(data.cell.raw || '');
+            if (val.includes('GAGAL')) {
+              data.cell.styles.textColor = [185, 28, 28];
+            } else if (val.includes('LOLOS')) {
+              data.cell.styles.textColor = [21, 128, 61];
+            }
+          } else if (data.section === 'body' && data.column.index === 9) {
+            const val = String(data.cell.raw || '');
+            if (val === 'LUNAS') {
+              data.cell.styles.textColor = [21, 128, 61];
+              data.cell.styles.fillColor = [240, 253, 244];
+            } else {
+              data.cell.styles.textColor = [185, 28, 28];
+              data.cell.styles.fillColor = [254, 242, 242];
             }
           }
         },
@@ -5765,35 +6299,30 @@ export class App implements OnInit, OnDestroy {
   }
 
   async exportExcelReport() {
-    const XLSX = await import('xlsx');
     const rows = this.buildExportRows();
-    const aoa = [
-      ['LEMBAGA KURSUS DAN PELATIHAN (LKP) PRESTASI NUSANTARA'],
-      ['LAPORAN RESMI REKAPITULASI NILAI OLIMPIADE SISWA NASIONAL'],
-      ['Total Peserta:', rows.length, 'Tanggal Cetak:', new Date().toLocaleString('id-ID')],
-      [],
-      ['Peringkat', 'Nama Anak', 'Asal Sekolah', 'Kota', 'Kategori Kelas', 'Babak Ujian', 'Mata Pelajaran', 'Waktu Pengerjaan', 'Nilai Akhir']
-    ];
-    rows.forEach((r, idx) => {
-      const m = Math.floor(r.waktuDetik / 60);
-      const s = r.waktuDetik % 60;
-      aoa.push([
-        idx + 1,
-        r.namaAnak,
-        r.namaSekolah,
-        r.kota,
-        r.kategoriKelas,
-        r.jenisUjian,
-        r.mataPelajaran,
-        `${m}m ${s}d`,
-        r.nilaiAkhir
-      ]);
-    });
-    const ws = XLSX.utils.aoa_to_sheet(aoa);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Rekap_Hasil_OSN');
-    XLSX.writeFile(wb, `Rekap_Nilai_OSN_${rows.length}_Peserta.xlsx`);
-    this.showToast(`Berhasil mengekspor ${rows.length} hasil ujian ke Excel!`, false);
+    if (!rows.length) {
+      this.showToast('Tidak ada data hasil ujian untuk di-export ke Excel!', true);
+      return;
+    }
+    try {
+      const XLSX = await import('xlsx');
+      const { aoa, colWidths } = buildRekapExcelExportData(rows, {
+        segment: this.rekapSegment(),
+        mapel: this.rekapFilterMapel(),
+        kategori: this.rekapFilterKategori(),
+        keyword: this.rekapSearchKeyword(),
+        totalAll: this.adminResults().length,
+      });
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      ws['!cols'] = colWidths;
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Rekap_Hasil_OSN');
+      const stageSlug = this.rekapSegment().replace(/\s+/g, '_');
+      XLSX.writeFile(wb, `Rekap_Nilai_OSN_${stageSlug}_${rows.length}_Peserta.xlsx`);
+      this.showToast(`Berhasil mengekspor ${rows.length} hasil ujian lengkap ke Excel!`, false);
+    } catch (err: any) {
+      this.showToast('Gagal export Excel rekapitulasi nilai: ' + (err?.message || err), true);
+    }
   }
 
   fictitiousCounts = computed(() => {
@@ -5901,55 +6430,27 @@ export class App implements OnInit, OnDestroy {
       this.showToast('Tidak ada data peserta untuk di-export ke Excel!', true);
       return;
     }
-    const XLSX = await import('xlsx');
-    const aoa = [
-      ['LEMBAGA KURSUS DAN PELATIHAN (LKP) PRESTASI NUSANTARA'],
-      ['PANITIA PUSAT OLIMPIADE SISWA NASIONAL (OSN) 2026'],
-      ['DATABASE RESMI PESERTA OLIMPIADE SISWA NASIONAL'],
-      ['Total Peserta:', students.length, 'Tanggal Export:', new Date().toLocaleString('id-ID')],
-      [],
-      [
-        'No',
-        'Tgl & Jam Daftar',
-        'ID Siswa',
-        'Nama Peserta',
-        'Nama Wali / Ortu',
-        'No. WhatsApp',
-        'Asal Sekolah',
-        'Alamat Lengkap',
-        'Kota / Kabupaten',
-        'Kategori Jenjang',
-        'Pilihan Mapel',
-        'Token Akses',
-        'Kuota Terpakai',
-        'Status Tiket Final'
-      ]
-    ];
-
-    students.forEach((s, idx) => {
-      aoa.push([
-        idx + 1,
-        this.formatTimestamp(s.timestampDaftar),
-        s.idSiswa || '-',
-        s.namaAnak || '-',
-        s.namaWali || '-',
-        s.noWa || '-',
-        s.namaSekolah || '-',
-        s.alamat || '-',
-        s.kota || '-',
-        s.kategoriKelas || '-',
-        s.pilihanMapel || '-',
-        s.tokenAkses || '-',
-        `${s.kuotaTerpakai || 0} / ${s.batasKuota || 2}`,
-        s.statusTiketFinal === 'AKTIF_LUNAS' ? 'LUNAS (AKTIF)' : 'TERKUNCI'
-      ]);
-    });
-
-    const ws = XLSX.utils.aoa_to_sheet(aoa);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Database_Peserta');
-    XLSX.writeFile(wb, `Database_Peserta_OSN_${students.length}_Siswa.xlsx`);
-    this.showToast(`Berhasil mengekspor ${students.length} data peserta ke Excel!`, false);
+    try {
+      const XLSX = await import('xlsx');
+      const { aoa, colWidths } = buildStudentsExcelExportData(students, this.adminResults(), {
+        kategori: this.studentFilterKategori(),
+        mapel: this.studentFilterMapel(),
+        startDate: this.studentFilterStartDate(),
+        endDate: this.studentFilterEndDate(),
+        examStage: this.studentFilterExamStage(),
+        keyword: this.pesertaSearchKeyword(),
+        totalAll: this.adminStudents().length,
+        batasKuotaDefault: Number(this.systemConfig().BATAS_KUOTA_UJIAN) || 2,
+      });
+      const ws = XLSX.utils.aoa_to_sheet(aoa);
+      ws['!cols'] = colWidths;
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, 'Database_Peserta');
+      XLSX.writeFile(wb, `Database_Peserta_OSN_${students.length}_Siswa.xlsx`);
+      this.showToast(`Berhasil mengekspor ${students.length} data peserta lengkap ke Excel!`, false);
+    } catch (err: any) {
+      this.showToast('Gagal export Excel data peserta: ' + (err?.message || err), true);
+    }
   }
 
   async exportStudentsPdf() {
@@ -6094,16 +6595,29 @@ export class App implements OnInit, OnDestroy {
       const kpiH = 9.5;
 
       // Box 1
+      const totalRegisteredAll = this.adminStudents().length;
+      const studentFilterSummary = buildFilterSummaryText({
+        kategori: this.studentFilterKategori(),
+        mapel: this.studentFilterMapel(),
+        startDate: this.studentFilterStartDate(),
+        endDate: this.studentFilterEndDate(),
+        examStage: this.studentFilterExamStage(),
+        keyword: this.pesertaSearchKeyword(),
+      });
       pdf.setFillColor(239, 246, 255);
       pdf.setDrawColor(191, 219, 254);
       pdf.roundedRect(margin, kpiY, kpiBoxWidth, kpiH, 1.5, 1.5, 'FD');
       pdf.setFontSize(6.5);
       pdf.setFont('helvetica', 'bold');
       pdf.setTextColor(30, 64, 175);
-      pdf.text('TOTAL PESERTA (TERFILTER)', margin + 3, kpiY + 3.5);
-      pdf.setFontSize(9);
+      pdf.text(totalCount === totalRegisteredAll ? 'TOTAL PESERTA TERDAFTAR' : `TOTAL PESERTA (DARI ${totalRegisteredAll})`, margin + 3, kpiY + 3.2);
+      pdf.setFontSize(8.2);
       pdf.setTextColor(15, 23, 42);
-      pdf.text(`${totalCount} Siswa Terdaftar`, margin + 3, kpiY + 7.8);
+      pdf.text(`${totalCount} Siswa`, margin + 3, kpiY + 6.4);
+      pdf.setFontSize(5.5);
+      pdf.setFont('helvetica', 'normal');
+      pdf.setTextColor(71, 85, 105);
+      pdf.text(studentFilterSummary.substring(0, 65), margin + 3, kpiY + 8.6);
 
       // Box 2
       const b2x = margin + kpiBoxWidth + 3;
@@ -6131,36 +6645,21 @@ export class App implements OnInit, OnDestroy {
       pdf.setTextColor(15, 23, 42);
       pdf.text(`${terkunciCount} Peserta (Belum Lunas)`, b3x + 3, kpiY + 7.8);
 
-      const tableData = students.map((s, idx) => {
-        const tglStr = formatWaktuDaftar(s.timestampDaftar || s.registeredAt || s.waktuDaftar);
-        const waliKontak = `${s.namaWali || '-'}\nWA: ${s.noWa || '-'}`;
-        const sekolahKota = `${s.namaSekolah || '-'}\n(${s.kota || 'INDONESIA'})`;
-        const katMapel = `${s.kategoriKelas || '-'}\n${s.pilihanMapel || '-'}`;
-        const statusTiket = s.statusTiketFinal === 'AKTIF_LUNAS' ? 'LUNAS' : 'TERKUNCI';
-        return [
-          String(idx + 1),
-          tglStr,
-          s.namaAnak?.toUpperCase() || '-',
-          waliKontak,
-          sekolahKota,
-          s.alamat || '-',
-          katMapel,
-          s.tokenAkses || '-',
-          statusTiket
-        ];
-      });
+      const defaultKuotaLimit = Math.max(1, Number(this.systemConfig().BATAS_KUOTA_UJIAN) || 2);
+      const tableData = buildStudentsPdfTableData(students, this.adminResults(), defaultKuotaLimit);
 
       autoTable(pdf, {
         startY: 60.5,
         margin: { left: margin, right: margin, bottom: 18 },
-        head: [['No', 'Tgl Daftar', 'Nama Peserta', 'Wali & Kontak', 'Asal Sekolah & Kota', 'Alamat Lengkap', 'Kategori & Mapel', 'Token Akses', 'Tiket Final']],
+        head: [['No', 'Tgl Daftar (WIB) & ID', 'Nama Peserta & NISN', 'Wali, WA & Email', 'Asal Sekolah & Kota', 'Alamat Lengkap', 'Kategori & Mapel', 'Token, Kuota & Babak', 'Tiket Final']],
         body: tableData,
         theme: 'striped',
         styles: {
           font: 'helvetica',
-          fontSize: 7,
-          cellPadding: 1.8,
+          fontSize: 6.2,
+          cellPadding: 1.5,
           valign: 'middle',
+          overflow: 'linebreak',
           lineColor: [226, 232, 240],
           lineWidth: 0.1
         },
@@ -6169,17 +6668,17 @@ export class App implements OnInit, OnDestroy {
           textColor: [255, 255, 255],
           fontStyle: 'bold',
           halign: 'center',
-          fontSize: 7.5
+          fontSize: 6.6
         },
         columnStyles: {
-          0: { halign: 'center', cellWidth: 10, fontStyle: 'bold' },
-          1: { cellWidth: 26, fontStyle: 'normal' },
-          2: { fontStyle: 'bold', cellWidth: 38 },
-          3: { cellWidth: 36 },
-          4: { cellWidth: 41 },
-          5: { cellWidth: 41 },
-          6: { cellWidth: 41 },
-          7: { halign: 'center', fontStyle: 'bold', cellWidth: 20, textColor: [30, 58, 138] },
+          0: { halign: 'center', cellWidth: 9, fontStyle: 'bold' },
+          1: { cellWidth: 28, fontSize: 5.8 },
+          2: { fontStyle: 'bold', cellWidth: 36 },
+          3: { cellWidth: 40 },
+          4: { cellWidth: 38 },
+          5: { cellWidth: 34 },
+          6: { cellWidth: 34 },
+          7: { cellWidth: 34, fontSize: 5.8 },
           8: { halign: 'center', fontStyle: 'bold', cellWidth: 20 }
         },
         alternateRowStyles: {
@@ -6188,7 +6687,7 @@ export class App implements OnInit, OnDestroy {
         didDrawCell: (data) => {
           if (data.section === 'body' && data.column.index === 8) {
             const val = String(data.cell.raw || '');
-            if (val === 'LUNAS') {
+            if (val.startsWith('LUNAS')) {
               data.cell.styles.textColor = [21, 128, 61];
               data.cell.styles.fillColor = [240, 253, 244];
             } else {
@@ -6278,43 +6777,312 @@ export class App implements OnInit, OnDestroy {
   }
 
   async downloadExamReceiptPdf() {
-    const el = document.getElementById('printableReceiptArea');
-    if (!el) return;
+    if (this.isDownloadingReceipt()) return;
+
+    const receipt: ExamReceiptLike | null = this.lastReceipt();
+    const stu = this.currentStudent();
+    if (!receipt && !stu) {
+      this.showToast('Data bukti ujian tidak ditemukan. Silakan selesaikan ujian terlebih dahulu.', true);
+      return;
+    }
+
+    this.isDownloadingReceipt.set(true);
     try {
-      const [{ default: html2canvas }, { default: jsPDF }] = await Promise.all([
-        import('html2canvas-pro'),
-        import('jspdf'),
-      ]);
-      const canvas = await html2canvas(el, {
-        scale: 2,
-        useCORS: true,
-        allowTaint: true,
-        backgroundColor: '#ffffff',
-        onclone: (clonedDoc: Document) => {
-          const styles = clonedDoc.querySelectorAll('style, link[rel="stylesheet"]');
-          styles.forEach(s => s.remove());
-          if (clonedDoc.body) {
-            clonedDoc.body.className = '';
-            clonedDoc.body.style.backgroundColor = '#ffffff';
-            clonedDoc.body.style.color = '#000000';
-            clonedDoc.body.style.margin = '0';
-            clonedDoc.body.style.padding = '0';
-          }
-          const safeStyle = clonedDoc.createElement('style');
-          safeStyle.textContent = `
-            * { box-sizing: border-box; }
-            body { margin: 0; padding: 0; background: #ffffff; color: #000000; font-family: 'Plus Jakarta Sans', Arial, sans-serif; }
-          `;
-          clonedDoc.head.appendChild(safeStyle);
-        }
+      const [{ default: jsPDF }] = await Promise.all([import('jspdf')]);
+
+      const merged: ExamReceiptLike = {
+        idHasil: receipt?.idHasil || '-',
+        timestamp: receipt?.timestamp || new Date().toISOString(),
+        tokenAkses: receipt?.tokenAkses || stu?.tokenAkses || '-',
+        namaAnak: receipt?.namaAnak || stu?.namaAnak || 'Peserta OSN',
+        namaSekolah: receipt?.namaSekolah || stu?.namaSekolah || '-',
+        kota: receipt?.kota || stu?.kota || '',
+        kategoriKelas: receipt?.kategoriKelas || stu?.kategoriKelas || '-',
+        jenisUjian: receipt?.jenisUjian || stu?.jenisUjian || '-',
+        mataPelajaran: receipt?.mataPelajaran || stu?.mataPelajaran || '-',
+        waktuDetik: receipt?.waktuDetik ?? null,
+        statusTiketFinal: receipt?.statusTiketFinal || stu?.statusTiketFinal || '',
+      };
+
+      const pdf = new jsPDF({
+        orientation: 'landscape',
+        unit: 'mm',
+        format: 'a5',
       });
-      const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a5' });
-      const width = 210;
-      const height = (canvas.height * width) / canvas.width;
-      pdf.addImage(canvas.toDataURL('image/jpeg', 0.98), 'JPEG', 0, 0, width, height);
-      pdf.save(`Bukti_Ujian_OSN_${Date.now()}.pdf`);
+
+      const pageW = 210;
+      const pageH = 148;
+      const margin = 10;
+      const innerW = pageW - margin * 2;
+
+      // Preload official logos & optional verification QR in parallel (timeout-safe)
+      const [kemendikRes, puspresnasRes, atmaRes, osnRes, lkpRes] = await Promise.all([
+        this.loadBase64Image('/assets/aistudio/image_c8be2c84_transparent.png', 4000),
+        this.loadBase64Image('/assets/aistudio/image_b14374f8_transparent.png', 4000),
+        this.loadBase64Image('/assets/aistudio/ATMA_-_BIRU_KUNING_NO_BACKGROUND_28b88032.png', 4000),
+        this.loadBase64Image('/assets/aistudio/LOGO_OSN_2_transparent.png', 4000),
+        this.loadBase64Image('/assets/aistudio/LKP_logo_transparent_v3_548fda2d.png', 4000),
+      ]);
+
+      const logoOsn = osnRes || (await this.svgToPngDataUrl(BRAND_LOGOS.osnMascotSVG, 160, 160));
+      const logoLkp = lkpRes || (await this.svgToPngDataUrl(BRAND_LOGOS.lkpShieldSVG, 160, 160));
+
+      let qrDataUrl = '';
+      try {
+        const origin = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+        const qrPayload =
+          origin && merged.tokenAkses && merged.tokenAkses !== '-'
+            ? `${origin}/api/puspresnas/verify?token=${encodeURIComponent(String(merged.tokenAkses))}`
+            : `OSN-RECEIPT:${merged.idHasil}|${merged.tokenAkses}|${merged.namaAnak}`;
+        const qrMod: any = await import('qrcode');
+        const toDataURL = qrMod?.toDataURL || qrMod?.default?.toDataURL;
+        if (typeof toDataURL === 'function') {
+          qrDataUrl = await toDataURL(qrPayload, {
+            width: 180,
+            margin: 1,
+            color: { dark: '#0f2b5b', light: '#ffffff' },
+          });
+        }
+      } catch {
+        qrDataUrl = '';
+      }
+
+      const drawLogoFit = (dataUrl: string, x: number, y: number, maxW: number, maxH: number, align: 'left' | 'right' | 'center' = 'left'): number => {
+        if (!dataUrl) return 0;
+        try {
+          const props = pdf.getImageProperties(dataUrl);
+          if (!props?.width || !props?.height) return 0;
+          const ratio = Math.min(maxW / props.width, maxH / props.height);
+          const w = props.width * ratio;
+          const h = props.height * ratio;
+          const drawX = align === 'right' ? x + (maxW - w) : align === 'center' ? x + (maxW - w) / 2 : x;
+          const drawY = y + (maxH - h) / 2;
+          pdf.addImage(dataUrl, 'PNG', drawX, drawY, w, h, undefined, 'FAST');
+          return w;
+        } catch {
+          return 0;
+        }
+      };
+
+      // Background card & decorative top ribbon
+      pdf.setFillColor(255, 255, 255);
+      pdf.rect(0, 0, pageW, pageH, 'F');
+
+      pdf.setFillColor(15, 43, 91); // Deep navy
+      pdf.rect(0, 0, pageW, 5.5, 'F');
+      pdf.setFillColor(245, 158, 11); // Amber accent
+      pdf.rect(0, 5.5, pageW, 1.5, 'F');
+
+      // Outer rounded border
+      pdf.setDrawColor(16, 185, 129); // Emerald border matching receipt modal
+      pdf.setLineWidth(0.6);
+      pdf.roundedRect(margin - 3, 9.5, innerW + 6, pageH - 16, 3, 3, 'S');
+
+      // Header logos row
+      const logoRowY = 12.5;
+      const logoRowH = 10.5;
+      let leftCursor = margin;
+      if (kemendikRes) {
+        leftCursor += drawLogoFit(kemendikRes, leftCursor, logoRowY, 34, logoRowH, 'left') + 3.5;
+      }
+      if (puspresnasRes) {
+        drawLogoFit(puspresnasRes, leftCursor, logoRowY, 30, logoRowH, 'left');
+      }
+
+      let rightCursor = pageW - margin;
+      if (logoOsn) {
+        const w = drawLogoFit(logoOsn, rightCursor - 11.5, logoRowY - 0.5, 11.5, logoRowH + 1, 'right');
+        rightCursor -= Math.max(w, 10) + 3;
+      }
+      if (logoLkp) {
+        const w = drawLogoFit(logoLkp, rightCursor - 11.5, logoRowY - 0.5, 11.5, logoRowH + 1, 'right');
+        rightCursor -= Math.max(w, 10) + 3;
+      }
+      if (atmaRes) {
+        drawLogoFit(atmaRes, rightCursor - 11.5, logoRowY - 0.5, 11.5, logoRowH + 1, 'right');
+      }
+
+      pdf.setDrawColor(226, 232, 240);
+      pdf.setLineWidth(0.3);
+      pdf.line(margin, 25.5, pageW - margin, 25.5);
+
+      // Document title row
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(14.5);
+      pdf.setTextColor(15, 23, 42);
+      pdf.text('BUKTI TANDA TERIMA UJIAN', margin, 33.5);
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(8);
+      pdf.setTextColor(30, 58, 138);
+      pdf.text('OLIMPIADE SISWA NASIONAL  •  LKP PRESTASI NUSANTARA', margin, 38.2);
+
+      // Verified pill badge on right
+      const badgeW = 48;
+      const badgeH = 8.5;
+      const badgeX = pageW - margin - badgeW;
+      const badgeY = 28.5;
+      pdf.setFillColor(236, 253, 245);
+      pdf.setDrawColor(16, 185, 129);
+      pdf.setLineWidth(0.35);
+      pdf.roundedRect(badgeX, badgeY, badgeW, badgeH, 2.2, 2.2, 'FD');
+      pdf.setFillColor(5, 150, 105);
+      pdf.circle(badgeX + 5, badgeY + badgeH / 2, 2.1, 'F');
+      pdf.setDrawColor(255, 255, 255);
+      pdf.setLineWidth(0.45);
+      pdf.line(badgeX + 4.1, badgeY + badgeH / 2, badgeX + 4.8, badgeY + badgeH / 2 + 0.8);
+      pdf.line(badgeX + 4.8, badgeY + badgeH / 2 + 0.8, badgeX + 6.1, badgeY + badgeH / 2 - 0.9);
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(7.5);
+      pdf.setTextColor(6, 95, 70);
+      pdf.text('TEREKAM DI SERVER', badgeX + 9.2, badgeY + 5.5);
+
+      // Main details card
+      const cardX = margin;
+      const cardY = 42.5;
+      const cardW = innerW;
+      const cardH = 54.5;
+      pdf.setFillColor(248, 250, 252);
+      pdf.setDrawColor(203, 213, 225);
+      pdf.setLineWidth(0.3);
+      pdf.roundedRect(cardX, cardY, cardW, cardH, 2.5, 2.5, 'FD');
+
+      const col1X = cardX + 5;
+      const col2X = cardX + cardW / 2 + 3;
+      const colW = cardW / 2 - 9;
+
+      const drawField = (
+        label: string,
+        value: string,
+        x: number,
+        y: number,
+        maxWidth: number,
+        opts?: { mono?: boolean; fontSize?: number; color?: [number, number, number] }
+      ) => {
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(6.5);
+        pdf.setTextColor(100, 116, 139);
+        pdf.text(label, x, y);
+
+        pdf.setFont(opts?.mono ? 'courier' : 'helvetica', 'bold');
+        pdf.setFontSize(opts?.fontSize ?? 9);
+        const [r, g, b] = opts?.color ?? [15, 23, 42];
+        pdf.setTextColor(r, g, b);
+        const lines = pdf.splitTextToSize(String(value || '-'), maxWidth);
+        pdf.text(lines.slice(0, 2), x, y + 4.4);
+      };
+
+      const displayTime = formatReceiptTimestamp(merged.timestamp);
+      const schoolAndCity =
+        merged.kota && merged.kota !== '-'
+          ? `${merged.namaSekolah || '-'} (${merged.kota})`
+          : String(merged.namaSekolah || '-');
+      const babakMapel = `${merged.jenisUjian || '-'}  •  ${merged.mataPelajaran || '-'}`;
+      const durationLabel = formatReceiptDuration(merged.waktuDetik);
+      const statusLabel = formatReceiptTicketStatus(merged.statusTiketFinal);
+
+      // Row 1
+      drawField('NOMOR REFERENSI', String(merged.idHasil || '-'), col1X, cardY + 6.5, colW, {
+        mono: true,
+        fontSize: 9.8,
+        color: [30, 58, 138],
+      });
+      drawField('WAKTU SELESAI', displayTime, col2X, cardY + 6.5, colW, { fontSize: 8.8 });
+
+      pdf.setDrawColor(226, 232, 240);
+      pdf.setLineWidth(0.2);
+      pdf.line(col1X, cardY + 14, cardX + cardW - 5, cardY + 14);
+
+      // Row 2: Nama Peserta (full width)
+      drawField('NAMA PESERTA', String(merged.namaAnak || '-').toUpperCase(), col1X, cardY + 19.5, cardW - 10, {
+        fontSize: 12,
+        color: [15, 23, 42],
+      });
+
+      pdf.line(col1X, cardY + 27.5, cardX + cardW - 5, cardY + 27.5);
+
+      // Row 3: Asal Sekolah / Kota | Token Akses
+      drawField('ASAL SEKOLAH / KOTA', schoolAndCity, col1X, cardY + 32.8, colW, { fontSize: 8.3 });
+      drawField('TOKEN AKSES PESERTA', String(merged.tokenAkses || '-'), col2X, cardY + 32.8, colW, {
+        mono: true,
+        fontSize: 9.5,
+        color: [15, 43, 91],
+      });
+
+      // Row 4: Kategori | Babak & Mapel
+      drawField('KATEGORI / JENJANG', String(merged.kategoriKelas || '-'), col1X, cardY + 42.5, colW, { fontSize: 8.5 });
+      drawField('BABAK & MATA PELAJARAN', babakMapel, col2X, cardY + 42.5, colW, { fontSize: 8.5 });
+
+      // Row 5 micro strip inside card bottom
+      pdf.setFillColor(241, 245, 249);
+      pdf.roundedRect(cardX + 0.5, cardY + cardH - 6.8, cardW - 1, 6.4, 1.5, 1.5, 'F');
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(6.6);
+      pdf.setTextColor(71, 85, 105);
+      pdf.text(`DURASI PENGERJAAN: ${durationLabel}`, col1X, cardY + cardH - 2.6);
+      pdf.text(`STATUS TIKET FINAL: ${statusLabel}`, col2X, cardY + cardH - 2.6);
+
+      // Official confirmation box + optional QR box
+      const confirmY = 101.5;
+      const confirmH = 26;
+      const qrBoxW = qrDataUrl ? 29 : 0;
+      const gap = qrDataUrl ? 3.5 : 0;
+      const confirmW = innerW - qrBoxW - gap;
+
+      pdf.setFillColor(236, 253, 245);
+      pdf.setDrawColor(110, 231, 183);
+      pdf.setLineWidth(0.35);
+      pdf.roundedRect(margin, confirmY, confirmW, confirmH, 2.5, 2.5, 'FD');
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(7.2);
+      pdf.setTextColor(6, 78, 59);
+      pdf.text('KONFIRMASI PEREKAMAN RESMI', margin + 5, confirmY + 5.8);
+
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(7.8);
+      pdf.setTextColor(6, 95, 70);
+      const confirmMsg =
+        'Terima kasih telah menyelesaikan ujian. Seluruh jawaban dan nilai/skor Anda telah berhasil direkam ke dalam sistem server OLIMPIADE SISWA NASIONAL dan selanjutnya akan diperiksa serta diverifikasi oleh Tim Panitia Penilaian. Pengumuman hasil resmi akan disampaikan sesuai jadwal panitia.';
+      const msgLines = pdf.splitTextToSize(confirmMsg, confirmW - 10);
+      pdf.text(msgLines, margin + 5, confirmY + 11.2, { lineHeightFactor: 1.38 });
+
+      if (qrDataUrl) {
+        const qrBoxX = margin + confirmW + gap;
+        pdf.setFillColor(255, 255, 255);
+        pdf.setDrawColor(203, 213, 225);
+        pdf.setLineWidth(0.3);
+        pdf.roundedRect(qrBoxX, confirmY, qrBoxW, confirmH, 2.2, 2.2, 'FD');
+        pdf.addImage(qrDataUrl, 'PNG', qrBoxX + 4.5, confirmY + 2.5, 20, 20, undefined, 'FAST');
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(5.4);
+        pdf.setTextColor(71, 85, 105);
+        pdf.text('VERIFIKASI PANITIA', qrBoxX + qrBoxW / 2, confirmY + 24.4, { align: 'center' });
+      }
+
+      // Footer
+      pdf.setDrawColor(226, 232, 240);
+      pdf.setLineWidth(0.25);
+      pdf.line(margin, 132.5, pageW - margin, 132.5);
+
+      pdf.setFont('helvetica', 'bold');
+      pdf.setFontSize(6.8);
+      pdf.setTextColor(51, 65, 85);
+      pdf.text('Panitia Pusat Olimpiade Siswa Nasional • LKP Prestasi Nusantara', margin, 136.8);
+
+      pdf.setFont('helvetica', 'normal');
+      pdf.setFontSize(6.5);
+      pdf.setTextColor(100, 116, 139);
+      const printedAt = formatReceiptTimestamp(new Date().toISOString());
+      pdf.text(`Dicetak: ${printedAt}`, pageW - margin, 136.8, { align: 'right' });
+
+      const fileName = buildExamReceiptFilename(merged);
+      pdf.save(fileName);
+      this.showToast(`Bukti ujian berhasil diunduh: ${fileName}`, false);
     } catch (err: any) {
-      this.showToast('Gagal unduh bukti ujian: ' + err.message, true);
+      this.showToast('Gagal mengunduh bukti ujian PDF: ' + (err?.message || err), true);
+    } finally {
+      this.isDownloadingReceipt.set(false);
     }
   }
 
@@ -6916,189 +7684,6 @@ export class App implements OnInit, OnDestroy {
   closePrivacyPolicyModal() {
     this.showPrivacyPolicyModal.set(false);
   }
-
-  // -------------------------------------------------------------
-  // Admin Sub-Tab 6: Knowledge Base WA CS AI (PDF)
-  // -------------------------------------------------------------
-  loadKnowledgeBaseMeta() {
-    this.isLoadingKnowledgeMeta.set(true);
-    this.knowledgeMetaError.set('');
-    this.cbtService.getWaCsAiKnowledgeMeta().subscribe({
-      next: res => {
-        this.isLoadingKnowledgeMeta.set(false);
-        this.knowledgeBaseDocs.set(Array.isArray(res?.documents) ? res.documents : []);
-        this.knowledgeBaseSyncedConfig.set(res?.syncedConfig || null);
-      },
-      error: err => {
-        this.isLoadingKnowledgeMeta.set(false);
-        this.knowledgeMetaError.set(
-          err?.error?.message || err?.message || 'Gagal memuat daftar dokumen Knowledge Base WA CS AI.'
-        );
-      },
-    });
-  }
-
-  getKnowledgeDocCardTitle(docId: KnowledgeBaseDocId): string {
-    const titles: Record<KnowledgeBaseDocId, string> = {
-      'pendaftaran-final':
-        'Dokumen 1: Pendaftaran, Tiket Final (Rp 99.000/siswa/mapel) & Kuota 2x/mapel',
-      'pembayaran-exclusive-puspresnas':
-        'Dokumen 2: Pembayaran Exclusive Puspresnas (Rp 199.000/siswa/mapel)',
-      'panduan-cek-lolos-juara':
-        'Dokumen 3: Panduan Cek Peserta Lolos Penyisihan & Data Juara + WA CS AI',
-      'panduan-pendaftaran-login-cbt-anticheat':
-        'Dokumen 4: Pendaftaran Baru, Login CBT, Anti-Cheat & 14 Troubleshooting Teknis',
-      'kemitraan-sekolah-esertifikat-bonus-privasi':
-        'Dokumen 5: Perwakilan Sekolah, E-Sertifikat 3 Babak, Klaim Bonus & UU PDP',
-    };
-    return titles[docId];
-  }
-
-  getKnowledgePreviewFallbackTitle(docId: KnowledgeBaseDocId): string {
-    const titles: Record<KnowledgeBaseDocId, string> = {
-      'pendaftaran-final': 'Modul 01: Pendaftaran & Tiket Final',
-      'pembayaran-exclusive-puspresnas': 'Modul 02: Pembayaran Exclusive Puspresnas',
-      'panduan-cek-lolos-juara': 'Modul 03: Panduan Cek Lolos Penyisihan & Data Juara',
-      'panduan-pendaftaran-login-cbt-anticheat': 'Modul 04: Teknis CBT, Anti-Cheat & Troubleshooting',
-      'kemitraan-sekolah-esertifikat-bonus-privasi':
-        'Modul 05: Perwakilan Sekolah, E-Sertifikat, Bonus & UU PDP',
-    };
-    return titles[docId];
-  }
-
-  downloadKnowledgeBasePdf(docId: KnowledgeBaseDocId) {
-    if (this.downloadingKnowledgeDocId()) return;
-    this.downloadingKnowledgeDocId.set(docId);
-    const fallbackNames: Record<KnowledgeBaseDocId, string> = {
-      'pendaftaran-final': 'Knowledge_Base_WA_CS_AI_Pendaftaran_Final_OSN_2026.pdf',
-      'pembayaran-exclusive-puspresnas':
-        'Knowledge_Base_WA_CS_AI_Pembayaran_Exclusive_Puspresnas_OSN_2026.pdf',
-      'panduan-cek-lolos-juara':
-        'Knowledge_Base_WA_CS_AI_Panduan_Cek_Lolos_Penyisihan_Juara_OSN_2026.pdf',
-      'panduan-pendaftaran-login-cbt-anticheat':
-        'Knowledge_Base_WA_CS_AI_Pendaftaran_Login_CBT_AntiCheat_Troubleshooting_OSN_2026.pdf',
-      'kemitraan-sekolah-esertifikat-bonus-privasi':
-        'Knowledge_Base_WA_CS_AI_Perwakilan_Sekolah_ESertifikat_Bonus_UUPDP_OSN_2026.pdf',
-    };
-    const fallbackName = fallbackNames[docId];
-
-    this.cbtService.downloadWaCsAiKnowledgePdf(docId).subscribe({
-      next: resp => {
-        this.downloadingKnowledgeDocId.set(null);
-        const blob = resp.body;
-        if (!blob || blob.size === 0) {
-          this.showToast('Gagal mengunduh PDF: dokumen kosong.', true);
-          return;
-        }
-        const disp = resp.headers.get('content-disposition') || '';
-        const match = disp.match(/filename="?([^"]+)"?/i);
-        const fileName = match?.[1] || fallbackName;
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement('a');
-        anchor.href = url;
-        anchor.download = fileName;
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1500);
-        this.showToast(`Dokumen ${fileName} berhasil diunduh!`, false);
-      },
-      error: err => {
-        this.downloadingKnowledgeDocId.set(null);
-        this.showToast(
-          'Gagal mengunduh PDF Knowledge Base: ' + (err?.error?.message || err?.message || 'Terjadi kesalahan server.'),
-          true
-        );
-      },
-    });
-  }
-
-  openKnowledgeBasePreview(docId: KnowledgeBaseDocId) {
-    this.activeKnowledgePreviewId.set(docId);
-    this.showKnowledgePreviewModal.set(true);
-    this.knowledgePreviewError.set('');
-    this.knowledgePreviewPageIndex.set(0);
-    this.knowledgePreviewViewMode.set('single');
-    this.fetchKnowledgeBasePreview(docId);
-  }
-
-  closeKnowledgeBasePreview() {
-    this.showKnowledgePreviewModal.set(false);
-    this.isLoadingKnowledgePreview.set(false);
-    this.knowledgePreviewRequestSeq++;
-  }
-
-  switchKnowledgePreviewDoc(docId: KnowledgeBaseDocId) {
-    if (this.activeKnowledgePreviewId() === docId && this.knowledgePreviewData()?.docId === docId) {
-      return;
-    }
-    this.activeKnowledgePreviewId.set(docId);
-    this.knowledgePreviewPageIndex.set(0);
-    this.fetchKnowledgeBasePreview(docId);
-  }
-
-  setKnowledgePreviewPage(idx: number) {
-    const count = this.knowledgePreviewData()?.pageCount || 0;
-    this.knowledgePreviewPageIndex.set(clampPreviewPageIndex(idx, count));
-  }
-
-  stepKnowledgePreviewPage(delta: number) {
-    const count = this.knowledgePreviewData()?.pageCount || 0;
-    this.knowledgePreviewPageIndex.set(
-      stepPreviewPageIndex(this.knowledgePreviewPageIndex(), delta, count)
-    );
-  }
-
-  setKnowledgePreviewViewMode(mode: 'single' | 'all') {
-    this.knowledgePreviewViewMode.set(mode);
-  }
-
-  private fetchKnowledgeBasePreview(docId: KnowledgeBaseDocId) {
-    const seq = ++this.knowledgePreviewRequestSeq;
-    this.isLoadingKnowledgePreview.set(true);
-    this.knowledgePreviewError.set('');
-    this.knowledgePreviewData.set(null);
-
-    this.cbtService.previewWaCsAiKnowledgePdf(docId).subscribe({
-      next: async res => {
-        if (seq !== this.knowledgePreviewRequestSeq) return;
-        try {
-          const pages =
-            Array.isArray(res.pages) && res.pages.length > 0
-              ? res.pages
-              : res.pdfBase64
-                ? await renderPdfBase64ToPngDataUrls(res.pdfBase64, 1.35)
-                : [];
-          if (seq !== this.knowledgePreviewRequestSeq) return;
-          if (!pages.length) {
-            throw new Error('Halaman PDF tidak dapat dirender.');
-          }
-          this.knowledgePreviewData.set({
-            docId: res.docId,
-            docCode: res.docCode,
-            title: res.title,
-            fileName: res.fileName,
-            pageCount: pages.length,
-            pages,
-          });
-          this.knowledgePreviewPageIndex.set(0);
-          this.isLoadingKnowledgePreview.set(false);
-        } catch (renderErr: any) {
-          if (seq !== this.knowledgePreviewRequestSeq) return;
-          this.isLoadingKnowledgePreview.set(false);
-          this.knowledgePreviewError.set(
-            'Gagal merender preview PDF: ' + (renderErr?.message || 'Kesalahan render browser.')
-          );
-        }
-      },
-      error: err => {
-        if (seq !== this.knowledgePreviewRequestSeq) return;
-        this.isLoadingKnowledgePreview.set(false);
-        this.knowledgePreviewError.set(
-          err?.error?.message || err?.message || 'Gagal memuat preview dokumen PDF Knowledge Base.'
-        );
-      },
-    });
-  }
 }
+
 

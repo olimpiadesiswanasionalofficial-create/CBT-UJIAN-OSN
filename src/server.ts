@@ -5,58 +5,51 @@ import {
   writeResponseToNodeResponse,
 } from '@angular/ssr/node';
 import express from 'express';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { join } from 'node:path';
+import {
+  buildAdminSessionCookie,
+  clearAdminSessionCookie,
+  extractAdminTokenFromRequest,
+  hasValidAdminCsrf,
+  isSecureProxyRequest,
+  signAdminSessionToken,
+  verifyAdminCredentials,
+  verifyAdminSessionToken,
+} from './server/admin-auth-utils.js';
 import { cbtStorage } from './server/cbt-storage.js';
 import { externalSyncClient } from './server/external-sync.js';
 import {
   getPdfPageCount,
-  renderPdfBufferToPngDataUrls,
   resolveTemplatePdfPath,
 } from './server/puspresnas-doc-utils.js';
-import {
-  generateWaCsAiKnowledgePdf,
-  getKnowledgeBaseCatalogMeta,
-  type KnowledgeBaseDocId,
-} from './server/wa-cs-ai-knowledge-pdf.js';
 
 const browserDistFolder = join(import.meta.dirname, '../browser');
 
-const ADMIN_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-const adminSessions = new Map<string, number>();
+const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
-function issueAdminSessionToken(): string {
-  const now = Date.now();
-  for (const [tok, expiresAt] of adminSessions.entries()) {
-    if (expiresAt <= now) {
-      adminSessions.delete(tok);
-    }
+const requireAdmin: express.RequestHandler = (req, res, next) => {
+  const { token } = extractAdminTokenFromRequest(req);
+  const session = verifyAdminSessionToken(token);
+  if (!session) {
+    res.status(401).json({
+      status: 'error',
+      message: 'Sesi admin tidak valid atau sudah berakhir. Silakan login ulang.',
+    });
+    return;
   }
-  const token = crypto.randomBytes(32).toString('hex');
-  adminSessions.set(token, now + ADMIN_SESSION_TTL_MS);
-  return token;
-}
-
-function isValidAdminRequest(req: express.Request): boolean {
-  const authHeader = String(req.headers.authorization || '').trim();
-  const bearerMatch = authHeader.match(/^Bearer\s+([a-f0-9]{64})$/i);
-  const rawToken = bearerMatch
-    ? bearerMatch[1]
-    : String(req.headers['x-admin-token'] || '').trim();
-  if (!rawToken || !/^[a-f0-9]{64}$/i.test(rawToken)) {
-    return false;
+  if (MUTATING_METHODS.has(req.method.toUpperCase()) && !hasValidAdminCsrf(req)) {
+    res.status(403).json({
+      status: 'error',
+      message: 'Permintaan admin ditolak karena verifikasi asal sesi tidak valid.',
+    });
+    return;
   }
-  const expiresAt = adminSessions.get(rawToken);
-  if (!expiresAt) return false;
-  if (expiresAt <= Date.now()) {
-    adminSessions.delete(rawToken);
-    return false;
-  }
-  return true;
-}
+  next();
+};
 
 const app = express();
+app.set('trust proxy', 1);
 const angularApp = new AngularNodeAppEngine();
 
 // Body parser for JSON (up to 50mb for Full DB Restore), URL-encoded, and simple-CORS text/plain JSON webhooks
@@ -169,295 +162,6 @@ app.get(['/api/privacy-policy.pdf', '/kebijakan-privasi-uu-pdp.pdf'], (_req, res
   res.sendFile(found);
 });
 
-function buildLiveKnowledgeConfigInput() {
-  const cfg = cbtStorage.getConfig();
-  return {
-    rekeningPembayaran: cfg.REKENING_PEMBAYARAN,
-    waAdminFinal: cfg.WA_ADMIN_FINAL,
-    durasiUjianMenit: cfg.DURASI_UJIAN_MENIT,
-    batasKuotaUjian: cfg.BATAS_KUOTA_UJIAN,
-    jadwalPenyisihanMulai: cfg.JADWAL_PENYISIHAN_MULAI,
-    jadwalPenyisihanSelesai: cfg.JADWAL_PENYISIHAN_SELESAI,
-    jadwalFinalMulai: cfg.JADWAL_FINAL_MULAI,
-    jadwalFinalSelesai: cfg.JADWAL_FINAL_SELESAI,
-  };
-}
-
-// WA CS AI Knowledge Base PDF #1: Pendaftaran, Pembayaran Tiket Final & Keuntungan Babak Final
-app.get(
-  [
-    '/api/knowledge-base/wa-cs-ai/pendaftaran-final.pdf',
-    '/docs/Knowledge_Base_WA_CS_AI_Pendaftaran_Final_OSN_2026.pdf',
-  ],
-  async (req, res) => {
-    try {
-      const { pdfBytes, spec } = await generateWaCsAiKnowledgePdf(
-        'pendaftaran-final',
-        buildLiveKnowledgeConfigInput()
-      );
-      const isDownload =
-        String(req.query['download'] || '').toLowerCase() === '1' ||
-        String(req.query['download'] || '').toLowerCase() === 'true';
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader(
-        'Content-Disposition',
-        `${isDownload ? 'attachment' : 'inline'}; filename="${spec.fileName}"`
-      );
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'no-store');
-      res.send(Buffer.from(pdfBytes));
-    } catch (err: any) {
-      console.error('[WA CS AI Knowledge PDF #1 Error]', err);
-      res.status(500).json({
-        status: 'error',
-        message: err?.message || 'Gagal membuat PDF Knowledge Base Pendaftaran & Tiket Final.',
-      });
-    }
-  }
-);
-
-// WA CS AI Knowledge Base PDF #2: Pembayaran Exclusive Dokumen Resmi Puspresnas (Rp 199.000)
-app.get(
-  [
-    '/api/knowledge-base/wa-cs-ai/pembayaran-exclusive-puspresnas.pdf',
-    '/docs/Knowledge_Base_WA_CS_AI_Pembayaran_Exclusive_Puspresnas_OSN_2026.pdf',
-  ],
-  async (req, res) => {
-    try {
-      const { pdfBytes, spec } = await generateWaCsAiKnowledgePdf(
-        'pembayaran-exclusive-puspresnas',
-        buildLiveKnowledgeConfigInput()
-      );
-      const isDownload =
-        String(req.query['download'] || '').toLowerCase() === '1' ||
-        String(req.query['download'] || '').toLowerCase() === 'true';
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader(
-        'Content-Disposition',
-        `${isDownload ? 'attachment' : 'inline'}; filename="${spec.fileName}"`
-      );
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'no-store');
-      res.send(Buffer.from(pdfBytes));
-    } catch (err: any) {
-      console.error('[WA CS AI Knowledge PDF #2 Error]', err);
-      res.status(500).json({
-        status: 'error',
-        message: err?.message || 'Gagal membuat PDF Knowledge Base Pembayaran Exclusive Puspresnas.',
-      });
-    }
-  }
-);
-
-// WA CS AI Knowledge Base PDF #3: Panduan Cek Data Peserta Lolos Babak Penyisihan & Data Juara + Pengetahuan WA CS AI
-app.get(
-  [
-    '/api/knowledge-base/wa-cs-ai/panduan-cek-lolos-juara.pdf',
-    '/docs/Knowledge_Base_WA_CS_AI_Panduan_Cek_Lolos_Penyisihan_Juara_OSN_2026.pdf',
-  ],
-  async (req, res) => {
-    try {
-      const { pdfBytes, spec } = await generateWaCsAiKnowledgePdf(
-        'panduan-cek-lolos-juara',
-        buildLiveKnowledgeConfigInput()
-      );
-      const isDownload =
-        String(req.query['download'] || '').toLowerCase() === '1' ||
-        String(req.query['download'] || '').toLowerCase() === 'true';
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader(
-        'Content-Disposition',
-        `${isDownload ? 'attachment' : 'inline'}; filename="${spec.fileName}"`
-      );
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'no-store');
-      res.send(Buffer.from(pdfBytes));
-    } catch (err: any) {
-      console.error('[WA CS AI Knowledge PDF #3 Error]', err);
-      res.status(500).json({
-        status: 'error',
-        message: err?.message || 'Gagal membuat PDF Panduan Cek Peserta Lolos & Data Juara.',
-      });
-    }
-  }
-);
-
-// WA CS AI Knowledge Base PDF #4: Panduan Pendaftaran Peserta Baru, Login CBT, Anti-Cheat, Kuota 2x/Mapel & Troubleshooting Teknis
-app.get(
-  [
-    '/api/knowledge-base/wa-cs-ai/panduan-pendaftaran-login-cbt-anticheat.pdf',
-    '/docs/Knowledge_Base_WA_CS_AI_Pendaftaran_Login_CBT_AntiCheat_Troubleshooting_OSN_2026.pdf',
-  ],
-  async (req, res) => {
-    try {
-      const { pdfBytes, spec } = await generateWaCsAiKnowledgePdf(
-        'panduan-pendaftaran-login-cbt-anticheat',
-        buildLiveKnowledgeConfigInput()
-      );
-      const isDownload =
-        String(req.query['download'] || '').toLowerCase() === '1' ||
-        String(req.query['download'] || '').toLowerCase() === 'true';
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader(
-        'Content-Disposition',
-        `${isDownload ? 'attachment' : 'inline'}; filename="${spec.fileName}"`
-      );
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'no-store');
-      res.send(Buffer.from(pdfBytes));
-    } catch (err: any) {
-      console.error('[WA CS AI Knowledge PDF #4 Error]', err);
-      res.status(500).json({
-        status: 'error',
-        message: err?.message || 'Gagal membuat PDF Knowledge Base Teknis CBT & Anti-Cheat.',
-      });
-    }
-  }
-);
-
-// WA CS AI Knowledge Base PDF #5: Perwakilan Sekolah, E-Sertifikat 3 Babak, Verifikasi Puspresnas, Klaim Bonus & Privasi UU PDP
-app.get(
-  [
-    '/api/knowledge-base/wa-cs-ai/kemitraan-sekolah-esertifikat-bonus-privasi.pdf',
-    '/docs/Knowledge_Base_WA_CS_AI_Perwakilan_Sekolah_ESertifikat_Bonus_UUPDP_OSN_2026.pdf',
-  ],
-  async (req, res) => {
-    try {
-      const { pdfBytes, spec } = await generateWaCsAiKnowledgePdf(
-        'kemitraan-sekolah-esertifikat-bonus-privasi',
-        buildLiveKnowledgeConfigInput()
-      );
-      const isDownload =
-        String(req.query['download'] || '').toLowerCase() === '1' ||
-        String(req.query['download'] || '').toLowerCase() === 'true';
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader(
-        'Content-Disposition',
-        `${isDownload ? 'attachment' : 'inline'}; filename="${spec.fileName}"`
-      );
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'no-store');
-      res.send(Buffer.from(pdfBytes));
-    } catch (err: any) {
-      console.error('[WA CS AI Knowledge PDF #5 Error]', err);
-      res.status(500).json({
-        status: 'error',
-        message: err?.message || 'Gagal membuat PDF Knowledge Base Perwakilan Sekolah, E-Sertifikat & UU PDP.',
-      });
-    }
-  }
-);
-
-// Admin catalog metadata & live page preview for WA CS AI Knowledge Base PDFs
-app.get('/api/admin/knowledge-base/wa-cs-ai/meta', (_req, res) => {
-  try {
-    const liveCfg = buildLiveKnowledgeConfigInput();
-    const docs = getKnowledgeBaseCatalogMeta(liveCfg);
-    res.json({
-      status: 'success',
-      syncedConfig: {
-        rekeningPembayaran: liveCfg.rekeningPembayaran,
-        waAdminFinal: liveCfg.waAdminFinal,
-        durasiUjianMenit: liveCfg.durasiUjianMenit,
-        batasKuotaUjian: liveCfg.batasKuotaUjian,
-      },
-      documents: docs,
-    });
-  } catch (err: any) {
-    res.status(500).json({ status: 'error', message: err?.message || 'Gagal memuat katalog Knowledge Base.' });
-  }
-});
-
-const waCsKnowledgePreviewCache = new Map<
-  string,
-  {
-    docId: KnowledgeBaseDocId;
-    docCode: string;
-    title: string;
-    fileName: string;
-    pageCount: number;
-    pages: string[];
-  }
->();
-
-app.post('/api/admin/knowledge-base/wa-cs-ai/preview', async (req, res) => {
-  if (!isValidAdminRequest(req)) {
-    res.status(401).json({
-      status: 'error',
-      message: 'Akses ditolak. Login sebagai Admin terlebih dahulu untuk mempreview dokumen Knowledge Base.',
-    });
-    return;
-  }
-  try {
-    const rawId = String(req.body?.docId || '').trim();
-    const validDocIds: KnowledgeBaseDocId[] = [
-      'pendaftaran-final',
-      'pembayaran-exclusive-puspresnas',
-      'panduan-cek-lolos-juara',
-      'panduan-pendaftaran-login-cbt-anticheat',
-      'kemitraan-sekolah-esertifikat-bonus-privasi',
-    ];
-    const docId: KnowledgeBaseDocId = validDocIds.includes(rawId as KnowledgeBaseDocId)
-      ? (rawId as KnowledgeBaseDocId)
-      : 'pendaftaran-final';
-    const liveCfg = buildLiveKnowledgeConfigInput();
-    const cacheKey = `${docId}::${JSON.stringify(liveCfg)}`;
-    const cached = waCsKnowledgePreviewCache.get(cacheKey);
-    if (cached) {
-      res.json({
-        status: 'success',
-        ...cached,
-      });
-      return;
-    }
-
-    const { pdfBytes, spec, pageCount } = await generateWaCsAiKnowledgePdf(docId, liveCfg);
-    let pages: string[] = [];
-    try {
-      pages = await renderPdfBufferToPngDataUrls(pdfBytes, 120);
-    } catch (gsErr) {
-      console.warn('[Admin WA CS AI Knowledge PDF Preview] Ghostscript fallback ke client pdf.js:', gsErr);
-    }
-
-    if (pages.length > 0) {
-      if (waCsKnowledgePreviewCache.size >= 10) {
-        waCsKnowledgePreviewCache.clear();
-      }
-      const payload = {
-        docId: spec.id,
-        docCode: spec.docCode,
-        title: spec.title,
-        fileName: spec.fileName,
-        pageCount: pages.length,
-        pages,
-      };
-      waCsKnowledgePreviewCache.set(cacheKey, payload);
-      res.json({
-        status: 'success',
-        ...payload,
-      });
-      return;
-    }
-
-    res.json({
-      status: 'success',
-      docId: spec.id,
-      docCode: spec.docCode,
-      title: spec.title,
-      fileName: spec.fileName,
-      pageCount,
-      pages: [],
-      pdfBase64: Buffer.from(pdfBytes).toString('base64'),
-    });
-  } catch (err: any) {
-    console.error('[Admin WA CS AI Knowledge PDF Preview Error]', err);
-    res.status(500).json({
-      status: 'error',
-      message: err?.message || 'Gagal merender preview PDF Knowledge Base.',
-    });
-  }
-});
-
 // -------------------------------------------------------------
 // CBT REST API Endpoints
 // -------------------------------------------------------------
@@ -467,8 +171,66 @@ app.get('/api/config/public', (req, res) => {
   res.json(cbtStorage.getPublicConfig());
 });
 
+// Public winners list (zero PII: omits noWa, emailWali, alamat, nisn, tokenAkses)
+app.get('/api/public/winners', (_req, res) => {
+  try {
+    res.json(cbtStorage.getPublicWinnersPayload());
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', message: err?.message || 'Gagal memuat daftar pengumuman publik.' });
+  }
+});
+
+// Lightweight live sync state probe
+app.get('/api/sync/state', (_req, res) => {
+  cbtStorage.reloadIfExternalFileChanged();
+  res.json({
+    status: 'success',
+    ...cbtStorage.getSyncState(),
+  });
+});
+
+// Real-time Server-Sent Events (SSE) stream for server <-> participants <-> admin sync
+app.get('/api/sync/stream', (req, res) => {
+  cbtStorage.reloadIfExternalFileChanged();
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const sendEvent = (eventName: string, payload: unknown) => {
+    try {
+      res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+    } catch {
+      // Ignore write error on closing socket
+    }
+  };
+
+  sendEvent('state', cbtStorage.getSyncState());
+
+  const unsubscribe = cbtStorage.subscribeSyncEvents((state) => {
+    sendEvent('sync', state);
+  });
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': ping\n\n');
+    } catch {
+      // Ignore
+    }
+  }, 25_000);
+  if (typeof heartbeat.unref === 'function') {
+    heartbeat.unref();
+  }
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+  });
+});
+
 // Update system configuration (Admin)
-app.post('/api/config', (req, res) => {
+app.post('/api/config', requireAdmin, (req, res) => {
   try {
     const updated = cbtStorage.updateConfig(req.body);
     res.json({
@@ -601,37 +363,88 @@ app.post('/api/students/submit-exam', (req, res) => {
   }
 });
 
-// Admin login verification
+// Admin login verification (HMAC-signed session token in HttpOnly cookie + Bearer response)
 app.post('/api/admin/login', (req, res) => {
-  const { username, password } = req.body;
+  const { username, password } = req.body || {};
   const u = String(username || '').trim();
   const p = String(password || '').trim();
 
-  if (u === 'adminpusat' && p === 'Nauracantik27') {
-    const adminToken = issueAdminSessionToken();
+  if (verifyAdminCredentials(u, p)) {
+    const { token: adminToken } = signAdminSessionToken(u);
+    res.setHeader(
+      'Set-Cookie',
+      buildAdminSessionCookie(adminToken, { secure: isSecureProxyRequest(req) })
+    );
     res.json({
       status: 'success',
       adminName: 'Administrator Pusat OSN',
       adminToken,
-      config: cbtStorage.getConfig()
+      config: cbtStorage.getConfig(),
     });
   } else {
-    res.json({
+    res.status(401).json({
       status: 'error',
-      message: 'Login Gagal: Username atau Password yang Anda masukkan salah!'
+      message: 'Login Gagal: Username atau Password yang Anda masukkan salah!',
     });
   }
 });
 
-// Admin-only official Puspresnas PDF download (Surat Keterangan & Laporan Analisis)
-app.post('/api/admin/puspresnas-docs/download', async (req, res) => {
-  if (!isValidAdminRequest(req)) {
+// Admin session probe (reads HttpOnly cookie or Bearer token)
+app.get('/api/admin/session', (req, res) => {
+  const { token } = extractAdminTokenFromRequest(req);
+  const session = verifyAdminSessionToken(token);
+  if (!session) {
     res.status(401).json({
       status: 'error',
-      message: 'Akses ditolak. Fitur unduhan Dokumen Resmi Puspresnas hanya tersedia khusus untuk Admin terautentikasi.',
+      authenticated: false,
+      message: 'Belum ada sesi admin aktif.',
     });
     return;
   }
+  res.json({
+    status: 'success',
+    authenticated: true,
+    adminName: 'Administrator Pusat OSN',
+    username: session.sub,
+    adminToken: token,
+    config: cbtStorage.getConfig(),
+  });
+});
+
+// Admin logout (clears HttpOnly session cookie)
+app.post('/api/admin/logout', (req, res) => {
+  if (!hasValidAdminCsrf(req)) {
+    res.status(403).json({
+      status: 'error',
+      message: 'Permintaan logout tidak valid.',
+    });
+    return;
+  }
+  res.setHeader(
+    'Set-Cookie',
+    clearAdminSessionCookie({ secure: isSecureProxyRequest(req) })
+  );
+  res.json({
+    status: 'success',
+    message: 'Berhasil keluar dari sesi Admin.',
+  });
+});
+
+// Enforce admin auth + CSRF on ALL remaining /api/admin/* routes
+app.use('/api/admin', requireAdmin);
+
+// Admin-only purge all caches, participants, and exam results (preserves question bank)
+app.post('/api/admin/purge-participants', requireAdmin, (_req, res) => {
+  try {
+    const result = cbtStorage.purgeParticipantsAndCaches();
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', message: err?.message || 'Gagal membersihkan data peserta dan cache.' });
+  }
+});
+
+// Admin-only official Puspresnas PDF download (Surat Keterangan & Laporan Analisis)
+app.post('/api/admin/puspresnas-docs/download', requireAdmin, async (req, res) => {
 
   try {
     const body = req.body || {};
@@ -696,15 +509,8 @@ app.get('/api/admin/data', (_req, res) => {
 });
 
 // Update student score/results individually (requires active admin session)
-app.post('/api/admin/results/update', (req, res) => {
+app.post('/api/admin/results/update', requireAdmin, (req, res) => {
   try {
-    if (!isValidAdminRequest(req)) {
-      res.status(401).json({
-        status: 'error',
-        message: 'Sesi admin tidak valid atau sudah berakhir. Silakan login ulang.',
-      });
-      return;
-    }
     const result = cbtStorage.updateSingleResult(req.body || {});
     if (result.status === 'error') {
       res.status((result as { statusCode?: number }).statusCode || 400).json(result);
@@ -963,14 +769,7 @@ app.post('/api/students/register-school', (req, res) => {
 });
 
 // Poin 17: Full database backup export (Admin-authenticated)
-app.get('/api/admin/backup/export', (req, res) => {
-  if (!isValidAdminRequest(req)) {
-    res.status(401).json({
-      status: 'error',
-      message: 'Akses ditolak. Fitur Full Backup Database hanya tersedia untuk Admin terautentikasi.',
-    });
-    return;
-  }
+app.get('/api/admin/backup/export', requireAdmin, (req, res) => {
   try {
     const result = cbtStorage.getFullBackup();
     const isDirectDownload = String(req.query['download'] || '').trim() === '1';
@@ -991,14 +790,7 @@ app.get('/api/admin/backup/export', (req, res) => {
 });
 
 // Poin 17: Full database backup restore (Admin-authenticated)
-app.post('/api/admin/backup/restore', (req, res) => {
-  if (!isValidAdminRequest(req)) {
-    res.status(401).json({
-      status: 'error',
-      message: 'Akses ditolak. Fitur Restore Database hanya tersedia untuk Admin terautentikasi.',
-    });
-    return;
-  }
+app.post('/api/admin/backup/restore', requireAdmin, (req, res) => {
   try {
     const result = cbtStorage.restoreFullBackup(req.body);
     if (result.status !== 'success') {

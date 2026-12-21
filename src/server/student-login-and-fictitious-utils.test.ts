@@ -162,3 +162,58 @@ test('removeFictitiousRecordsOnly deletes legacy SISWA-* and isFictitious record
   assert.deepEqual(cleaned.students.map((s) => s.idSiswa), ['STU-0001', 'SCH-06646-1', 'BOT-999']);
   assert.deepEqual(cleaned.results.map((r) => r.idHasil), ['RES-1']);
 });
+
+test('generateUniqueFictitiousBatch aligns mapel, quota/ticket maps, chronological ISO timestamps, duration bounds, and 20-question B/S/score math', () => {
+  const fixedNow = Date.parse('2026-12-20T05:00:00.000Z');
+  const batch = generateUniqueFictitiousBatch({
+    count: 100,
+    existingStudents: [],
+    existingResults: [],
+    now: fixedNow,
+    durasiUjianMenit: 20,
+    batasKuota: 2,
+  });
+
+  const stuByToken = new Map(batch.students.map((s) => [s.tokenAkses, s]));
+  assert.equal(batch.students.length, 100);
+  assert.equal(batch.results.length, 100);
+  assert.equal(batch.failCount, 30);
+  assert.equal(batch.passCount, 70);
+
+  for (const r of batch.results) {
+    const stu = stuByToken.get(r.tokenAkses);
+    assert.ok(stu, `Result ${r.idHasil} must have matching student`);
+
+    // 1. Registered mapel matches exam result mapel 1:1
+    assert.equal(stu.pilihanMapel, r.mataPelajaran);
+    assert.ok(Object.prototype.hasOwnProperty.call(stu.kuotaPerMapel, r.mataPelajaran));
+    assert.ok(Object.prototype.hasOwnProperty.call(stu.tiketFinalPerMapel, r.mataPelajaran));
+    assert.equal(stu.tiketFinalPerMapel[r.mataPelajaran], r.statusTiketFinal);
+    assert.equal(stu.statusTiketFinal, r.statusTiketFinal);
+
+    // Quota rules: Simulasi=0, Penyisihan=1, Final=2
+    const expectedQuota = r.jenisUjian === 'Simulasi Ujian' ? 0 : r.jenisUjian === 'Babak Final' ? 2 : 1;
+    assert.equal(stu.kuotaTerpakai, expectedQuota);
+    assert.equal(stu.kuotaPerMapel[r.mataPelajaran], expectedQuota);
+
+    // 2. Chronological UTC ISO timestamps ending in Z, never in the future, duration within 20 min (1200s)
+    assert.match(stu.timestampDaftar, /Z$/);
+    assert.equal(stu.registeredAt, stu.timestampDaftar);
+    assert.equal(stu.waktuDaftar, stu.timestampDaftar);
+    assert.match(r.timestamp, /Z$/);
+
+    const regMs = Date.parse(stu.timestampDaftar);
+    const examFinishMs = Date.parse(r.timestamp);
+    assert.ok(r.waktuDetik > 0 && r.waktuDetik <= 1200, `Duration out of bounds: ${r.waktuDetik}`);
+    const examStartMs = examFinishMs - r.waktuDetik * 1000;
+    assert.ok(examFinishMs <= fixedNow, 'Exam finish timestamp must not be in the future');
+    assert.ok(regMs < examStartMs, 'Registration must strictly precede exam start');
+
+    // 3. Exact 20-question B/S/score math
+    assert.ok(r.totalBenar >= 0 && r.totalBenar <= 20);
+    assert.ok(r.totalSalah >= 0 && r.totalSalah <= 20);
+    assert.equal(r.totalBenar + r.totalSalah, 20);
+    assert.equal(r.nilaiAkhir, Math.round((r.totalBenar / 20) * 100));
+  }
+});
+

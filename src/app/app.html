@@ -418,12 +418,18 @@
         <div class="flex justify-between text-emerald-700"><span>Sudah Dijawab:</span><b>{{ answeredCount() }} Soal</b></div>
         <div class="flex justify-between text-rose-600"><span>Belum Dijawab:</span><b>{{ examQuestions().length - answeredCount() }} Soal</b></div>
       </div>
+      @if (pendingExamSubmitPayload() && !isSubmittingExam()) {
+        <div class="mb-4 p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-900 font-semibold">
+          <i class="fa-solid fa-wifi mr-1"></i>
+          Jawaban Anda aman tersimpan sementara di perangkat. Klik <b>Kirim Sekarang</b> untuk mengirim ke server.
+        </div>
+      }
       <div class="flex gap-3">
-        <button type="button" (click)="showConfirmSubmitModal.set(false)" class="flex-1 py-2.5 bg-slate-200 hover:bg-slate-300 text-slate-800 font-bold rounded-xl cursor-pointer">
+        <button type="button" [disabled]="isSubmittingExam()" (click)="showConfirmSubmitModal.set(false)" class="flex-1 py-2.5 bg-slate-200 hover:bg-slate-300 disabled:opacity-50 text-slate-800 font-bold rounded-xl cursor-pointer">
           Periksa Lagi
         </button>
-        <button type="button" (click)="executeFinalSubmit()" class="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl cursor-pointer shadow">
-          Kirim Sekarang
+        <button type="button" [disabled]="isSubmittingExam()" (click)="executeFinalSubmit()" class="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold rounded-xl cursor-pointer shadow">
+          {{ isSubmittingExam() ? 'Mengirim Jawaban...' : 'Kirim Sekarang' }}
         </button>
       </div>
     </div>
@@ -449,7 +455,9 @@
         </div>
         <div class="flex items-center justify-between border-b pb-4">
           <div class="flex items-center gap-3">
-            <img src="/assets/aistudio/LOGO_OSN_2_transparent.png" alt="Logo Resmi OSN" class="w-12 h-12 object-contain shrink-0" referrerpolicy="no-referrer" />
+            <div class="w-10 h-10 rounded-xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-900 shrink-0">
+              <i class="fa-solid fa-file-shield text-lg"></i>
+            </div>
             <div>
               <h3 class="text-lg font-black text-slate-900">BUKTI TANDA TERIMA UJIAN</h3>
               <p class="text-xs font-bold text-blue-900">OLIMPIADE SISWA NASIONAL • LKP PRESTASI NUSANTARA</p>
@@ -461,6 +469,8 @@
           <div><span class="text-slate-400 block font-bold">NOMOR REFERENSI</span><b class="font-mono text-sm text-blue-900">{{ lastReceipt()?.idHasil }}</b></div>
           <div><span class="text-slate-400 block font-bold">WAKTU SELESAI</span><b>{{ lastReceipt()?.timestamp }}</b></div>
           <div class="col-span-2"><span class="text-slate-400 block font-bold">NAMA PESERTA</span><b class="text-base text-slate-900">{{ lastReceipt()?.namaAnak }}</b></div>
+          <div><span class="text-slate-400 block font-bold">ASAL SEKOLAH</span><b>{{ lastReceipt()?.namaSekolah || currentStudent()?.namaSekolah || '-' }}</b></div>
+          <div><span class="text-slate-400 block font-bold">TOKEN AKSES</span><b class="font-mono text-blue-900">{{ lastReceipt()?.tokenAkses || currentStudent()?.tokenAkses || '-' }}</b></div>
           <div><span class="text-slate-400 block font-bold">KATEGORI</span><b>{{ lastReceipt()?.kategoriKelas }}</b></div>
           <div><span class="text-slate-400 block font-bold">BABAK & MAPEL</span><b>{{ lastReceipt()?.jenisUjian }} • {{ lastReceipt()?.mataPelajaran }}</b></div>
         </div>
@@ -518,8 +528,9 @@
       }
 
       <div class="mt-4 flex flex-wrap gap-2.5">
-        <button type="button" (click)="downloadExamReceiptPdf()" class="flex-1 py-3 px-3 rounded-xl bg-blue-900 hover:bg-blue-800 text-white font-extrabold text-xs cursor-pointer shadow flex items-center justify-center gap-1.5">
-          <i class="fa-solid fa-file-pdf"></i> Unduh Bukti Ujian (PDF)
+        <button type="button" data-testid="result-download-receipt-btn" (click)="downloadExamReceiptPdf()" [disabled]="isDownloadingReceipt()" class="flex-1 py-3 px-3 rounded-xl bg-blue-900 hover:bg-blue-800 disabled:opacity-60 disabled:cursor-wait text-white font-extrabold text-xs cursor-pointer shadow flex items-center justify-center gap-1.5 transition">
+          <i [class]="isDownloadingReceipt() ? 'fa-solid fa-spinner fa-spin' : 'fa-solid fa-file-pdf'"></i>
+          <span>{{ isDownloadingReceipt() ? 'Menyiapkan Bukti PDF...' : 'Unduh Bukti Ujian (PDF)' }}</span>
         </button>
         <button type="button" data-testid="result-download-cert-btn" (click)="downloadOwnCertificateAsStudent()" [class]="getCertDownloadGuard(currentStudent()).allowed ? 'flex-1 py-3 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-xs cursor-pointer shadow flex items-center justify-center gap-1.5' : 'flex-1 py-3 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs cursor-pointer shadow flex items-center justify-center gap-1.5'">
           <i [class]="getCertDownloadGuard(currentStudent()).allowed ? 'fa-solid fa-award' : 'fa-solid fa-lock'"></i>
@@ -857,8 +868,8 @@
               </div>
             </div>
 
-            <button type="button" (click)="handleBatchRegistration()" class="w-full py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm shadow-lg cursor-pointer">
-              <i class="fa-solid fa-user-check mr-1"></i> DAFTARKAN PESERTA & GENERATE TOKEN
+            <button type="button" [disabled]="isSubmittingRegistration()" (click)="handleBatchRegistration()" class="w-full py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-extrabold text-sm shadow-lg cursor-pointer">
+              <i class="fa-solid fa-user-check mr-1"></i> {{ isSubmittingRegistration() ? 'MENYIMPAN PENDAFTARAN...' : 'DAFTARKAN PESERTA & GENERATE TOKEN' }}
             </button>
           </form>
         }
@@ -1040,13 +1051,26 @@
               <!-- Text-To-Speech (TTS) Per Soal -->
               <div class="flex items-center gap-1.5">
                 @if (speakingQuestionId() !== q.idSoal) {
-                  <button type="button" (click)="playQuestionSpeech(q, idx + 1)" class="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs shadow-sm flex items-center gap-1.5 cursor-pointer">
+                  <button
+                    type="button"
+                    data-testid="question-audio-play-btn"
+                    [attr.aria-label]="isEnglishSubject(q.mataPelajaran) ? 'Listen to question ' + (idx + 1) : 'Dengarkan soal nomor ' + (idx + 1)"
+                    (click)="playQuestionSpeech(q, idx + 1)"
+                    class="px-3 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-black text-xs shadow-sm flex items-center gap-1.5 cursor-pointer transition"
+                  >
                     <i class="fa-solid fa-volume-high"></i>
-                    <span>{{ (q.mataPelajaran || '').toLowerCase().includes('inggris') ? '🔊 Listen to Question' : '🔊 Dengarkan Soal' }}</span>
+                    <span>{{ isEnglishSubject(q.mataPelajaran) ? 'Listen to Question' : 'Dengarkan Soal' }}</span>
                   </button>
                 } @else {
-                  <button type="button" (click)="stopQuestionSpeech()" class="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs shadow-sm flex items-center gap-1.5 cursor-pointer animate-pulse">
-                    <i class="fa-solid fa-stop"></i> ⏹️ Hentikan Suara
+                  <button
+                    type="button"
+                    data-testid="question-audio-stop-btn"
+                    [attr.aria-label]="isEnglishSubject(q.mataPelajaran) ? 'Stop audio for question ' + (idx + 1) : 'Hentikan suara soal nomor ' + (idx + 1)"
+                    (click)="stopQuestionSpeech()"
+                    class="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-black text-xs shadow-sm flex items-center gap-1.5 cursor-pointer animate-pulse transition"
+                  >
+                    <i class="fa-solid fa-stop"></i>
+                    <span>{{ isEnglishSubject(q.mataPelajaran) ? 'Stop Audio' : 'Hentikan Suara' }}</span>
                   </button>
                 }
               </div>
@@ -1227,9 +1251,6 @@
           <button type="button" (click)="switchAdminSubTab('META')" [class]="activeAdminTab() === 'META' ? 'px-4 py-2 rounded-xl text-xs font-extrabold whitespace-nowrap bg-amber-400 text-slate-950 shadow cursor-pointer' : 'px-4 py-2 rounded-xl text-xs font-extrabold whitespace-nowrap text-slate-300 hover:bg-slate-800 cursor-pointer'">
             <i class="fa-brands fa-meta mr-1"></i> 5. Meta Pixel & HTML Meta
           </button>
-          <button type="button" data-testid="admin-tab-kb-wa-cs" (click)="switchAdminSubTab('KB_WA_CS')" [class]="activeAdminTab() === 'KB_WA_CS' ? 'px-4 py-2 rounded-xl text-xs font-extrabold whitespace-nowrap bg-amber-400 text-slate-950 shadow cursor-pointer' : 'px-4 py-2 rounded-xl text-xs font-extrabold whitespace-nowrap text-slate-300 hover:bg-slate-800 cursor-pointer'">
-            <i class="fa-solid fa-file-pdf mr-1"></i> 6. Knowledge Base WA CS AI (PDF)
-          </button>
         </div>
       </div>
     </header>
@@ -1379,7 +1400,7 @@
                       @let rekapFinalStatus = getResultFinalTicketStatus(r);
                       <td class="p-3">
                         <span class="font-mono font-bold text-blue-900">{{ r.tokenAkses }}</span><br>
-                        <span class="text-[10px] text-slate-400">{{ r.timestamp }}</span><br>
+                        <span class="text-[10px] text-slate-500 font-medium">{{ formatTimestamp(r.timestamp) }}</span><br>
                         <span [class]="'inline-block mt-1 px-2 py-0.5 rounded-full text-[9px] font-extrabold ' + (rekapFinalStatus === 'AKTIF_LUNAS' ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' : 'bg-rose-100 text-rose-800 border border-rose-300')">
                           Final: {{ rekapFinalStatus === 'AKTIF_LUNAS' ? 'LUNAS' : 'TERKUNCI' }}
                         </span>
@@ -2799,129 +2820,6 @@
         </div>
       }
 
-      <!-- ====================================================================
-           SUB-TAB 6: KNOWLEDGE BASE WA CS AI (DOKUMEN PDF RESMI)
-      ===================================================================== -->
-      @if (activeAdminTab() === 'KB_WA_CS') {
-        <div class="space-y-6" data-testid="admin-kb-wa-cs-panel">
-          <div class="bg-white rounded-2xl border border-slate-200 p-6 space-y-4">
-            <div class="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
-              <div class="space-y-1 max-w-3xl">
-                <p class="text-xs font-semibold text-slate-500">Dokumen Sumber Pengetahuan Resmi · Format PDF Vektor Siap Unggah ke WA CS AI</p>
-                <h3 class="text-xl font-black text-slate-900 tracking-tight">
-                  Knowledge Base WhatsApp CS AI (5 Dokumen PDF Super Rinci)
-                </h3>
-                <p class="text-xs text-slate-600 leading-relaxed">
-                  Unduh kelima dokumen PDF ini untuk langsung diunggah ke Knowledge Base / RAG WhatsApp CS AI Anda maupun dibagikan sebagai panduan resmi peserta &amp; sekolah. Mencakup pendaftaran &amp; tiket final, pembayaran exclusive Puspresnas, panduan cek peserta lolos &amp; data juara, teknis pendaftaran/login CBT/anti-cheat/14 troubleshooting, hingga kemitraan perwakilan sekolah, E-Sertifikat 3 babak, klaim bonus &amp; kebijakan privasi UU PDP—seluruhnya tersinkron otomatis dengan pengaturan sistem aktif.
-                </p>
-              </div>
-              <button type="button" (click)="loadKnowledgeBaseMeta()" [disabled]="isLoadingKnowledgeMeta()" class="px-4 py-2 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer transition">
-                <i class="fa-solid fa-rotate mr-1.5" [class.animate-spin]="isLoadingKnowledgeMeta()"></i> Segarkan Data Live
-              </button>
-            </div>
-
-            @if (knowledgeBaseSyncedConfig(); as scfg) {
-              <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-slate-600 pt-1">
-                <span>Rekening Aktif: <b class="font-mono text-slate-900 tabular-nums">{{ scfg.rekeningPembayaran }}</b></span>
-                <span aria-hidden="true" class="text-slate-300">·</span>
-                <span>WA Admin Pusat: <b class="font-mono text-slate-900 tabular-nums">+{{ scfg.waAdminFinal }}</b></span>
-                <span aria-hidden="true" class="text-slate-300">·</span>
-                <span>Kuota: <b class="font-mono text-slate-900 tabular-nums">{{ scfg.batasKuotaUjian }}x / siswa / mapel</b></span>
-                <span aria-hidden="true" class="text-slate-300">·</span>
-                <span>Tiket Final: <b class="font-mono text-slate-900 tabular-nums">Rp 99.000 / siswa / mapel</b></span>
-                <span aria-hidden="true" class="text-slate-300">·</span>
-                <span>Exclusive Puspresnas: <b class="font-mono text-slate-900 tabular-nums">Rp 199.000 / siswa / mapel</b></span>
-              </div>
-            }
-          </div>
-
-          @if (knowledgeMetaError()) {
-            <div class="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center justify-between gap-3">
-              <span>{{ knowledgeMetaError() }}</span>
-              <button type="button" (click)="loadKnowledgeBaseMeta()" class="px-3 py-1.5 rounded-lg bg-rose-700 text-white font-bold cursor-pointer">Coba Lagi</button>
-            </div>
-          }
-
-          @if (isLoadingKnowledgeMeta() && knowledgeBaseDocs().length === 0) {
-            <div class="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-6">
-              <div class="bg-white rounded-2xl border border-slate-200 p-6 h-80 animate-pulse"></div>
-              <div class="bg-white rounded-2xl border border-slate-200 p-6 h-80 animate-pulse"></div>
-              <div class="bg-white rounded-2xl border border-slate-200 p-6 h-80 animate-pulse"></div>
-            </div>
-          } @else {
-            <div class="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-6 items-stretch">
-              @for (doc of knowledgeBaseDocs(); track doc.id; let dIdx = $index) {
-                <article
-                  [attr.data-testid]="'kb-doc-card-' + doc.id"
-                  class="bg-white rounded-2xl border border-slate-200 p-6 flex flex-col justify-between gap-5">
-                  <div class="space-y-4">
-                    <div class="space-y-1.5">
-                      <div class="flex flex-wrap items-center gap-2 text-xs text-slate-500 font-medium tabular-nums">
-                        <span class="font-bold text-slate-900">Modul 0{{ dIdx + 1 }}</span>
-                        <span aria-hidden="true">·</span>
-                        <span class="font-mono">{{ doc.docCode }}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>{{ doc.chapters.length }} Bab Lengkap</span>
-                      </div>
-                      <h4 class="text-base font-black text-slate-900 leading-snug">
-                        {{ getKnowledgeDocCardTitle(doc.id) }}
-                      </h4>
-                      <p class="text-xs text-slate-600 leading-relaxed">
-                        {{ doc.subtitle }}
-                      </p>
-                    </div>
-
-                    <div class="border-t border-slate-100 pt-3.5 space-y-2">
-                      <p class="text-[11px] font-bold text-slate-500">Fakta Kunci dalam Dokumen</p>
-                      <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-xs">
-                        @for (fact of doc.keyFacts.slice(0, 4); track fact.label) {
-                          <div class="space-y-0.5">
-                            <dt class="text-[11px] text-slate-500">{{ fact.label }}</dt>
-                            <dd class="font-bold text-slate-900 break-words tabular-nums">{{ fact.value }}</dd>
-                          </div>
-                        }
-                      </dl>
-                    </div>
-
-                    <div class="border-t border-slate-100 pt-3.5 space-y-2">
-                      <p class="text-[11px] font-bold text-slate-500">Struktur Materi ({{ doc.chapters.length }} Bab)</p>
-                      <ol class="space-y-2 text-xs">
-                        @for (ch of doc.chapters; track ch.number) {
-                          <li class="leading-snug">
-                            <span class="font-bold text-slate-900">{{ ch.number }}.</span>
-                            <span class="font-semibold text-slate-800 ml-1">{{ ch.title }}</span>
-                          </li>
-                        }
-                      </ol>
-                    </div>
-                  </div>
-
-                  <div class="pt-4 border-t border-slate-100 flex flex-wrap items-center gap-2.5">
-                    <button
-                      type="button"
-                      [attr.data-testid]="'kb-download-btn-' + doc.id"
-                      (click)="downloadKnowledgeBasePdf(doc.id)"
-                      [disabled]="downloadingKnowledgeDocId() === doc.id"
-                      class="flex-1 py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-xs font-extrabold whitespace-nowrap flex items-center justify-center gap-2 cursor-pointer transition">
-                      <i [class]="downloadingKnowledgeDocId() === doc.id ? 'fa-solid fa-spinner animate-spin' : 'fa-solid fa-file-arrow-down'"></i>
-                      <span>{{ downloadingKnowledgeDocId() === doc.id ? 'Menyiapkan PDF...' : 'Unduh PDF Siap Unggah' }}</span>
-                    </button>
-                    <button
-                      type="button"
-                      [attr.data-testid]="'kb-preview-btn-' + doc.id"
-                      (click)="openKnowledgeBasePreview(doc.id)"
-                      class="py-2.5 px-4 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-900 text-xs font-bold whitespace-nowrap flex items-center justify-center gap-2 cursor-pointer transition">
-                      <i class="fa-solid fa-eye"></i>
-                      <span>Preview PDF</span>
-                    </button>
-                  </div>
-                </article>
-              }
-            </div>
-          }
-        </div>
-      }
-
     </main>
 
     <footer class="w-full py-2.5 px-4 text-center border-t border-slate-200 bg-white">
@@ -3440,24 +3338,30 @@
       <thead>
         <tr class="bg-blue-900 text-white uppercase">
           <th class="border border-slate-400 p-2 text-center">No</th>
-          <th class="border border-slate-400 p-2">Nama Anak</th>
+          <th class="border border-slate-400 p-2">Token & Waktu (WIB)</th>
+          <th class="border border-slate-400 p-2">Nama Anak & NISN</th>
           <th class="border border-slate-400 p-2">Asal Sekolah & Kota</th>
           <th class="border border-slate-400 p-2">Kategori</th>
           <th class="border border-slate-400 p-2">Babak & Mapel</th>
           <th class="border border-slate-400 p-2 text-center">Waktu</th>
-          <th class="border border-slate-400 p-2 text-center">Nilai Akhir</th>
+          <th class="border border-slate-400 p-2 text-center">B / S</th>
+          <th class="border border-slate-400 p-2 text-center">Nilai & Status</th>
+          <th class="border border-slate-400 p-2 text-center">Tiket</th>
         </tr>
       </thead>
       <tbody>
         @for (r of buildExportRows(); track r.idHasil; let idx = $index) {
           <tr>
             <td class="border border-slate-400 p-1.5 text-center font-bold">{{ idx + 1 }}</td>
-            <td class="border border-slate-400 p-1.5 font-bold">{{ r.namaAnak }}</td>
+            <td class="border border-slate-400 p-1.5 font-mono text-[10px]">{{ r.tokenAkses }}<br>{{ r.waktuUjianWib }}</td>
+            <td class="border border-slate-400 p-1.5 font-bold">{{ r.namaAnak }}@if (r.nisn && r.nisn !== '-') {<br><span class="font-normal text-[10px]">NISN: {{ r.nisn }}</span>}</td>
             <td class="border border-slate-400 p-1.5">{{ r.namaSekolah }} ({{ r.kota }})</td>
             <td class="border border-slate-400 p-1.5">{{ r.kategoriKelas }}</td>
             <td class="border border-slate-400 p-1.5">{{ r.jenisUjian }} - {{ r.mataPelajaran }}</td>
-            <td class="border border-slate-400 p-1.5 text-center">{{ formatSeconds(r.waktuDetik) }}</td>
-            <td class="border border-slate-400 p-1.5 text-center font-extrabold">{{ r.nilaiAkhir }}</td>
+            <td class="border border-slate-400 p-1.5 text-center">{{ r.durasiLabel }}</td>
+            <td class="border border-slate-400 p-1.5 text-center font-bold">{{ r.labelBS }}</td>
+            <td class="border border-slate-400 p-1.5 text-center font-extrabold">{{ r.nilaiAkhir }}<br><span class="text-[9px]">{{ r.statusLolosLabel }}</span></td>
+            <td class="border border-slate-400 p-1.5 text-center font-bold">{{ r.statusTiketFinal === 'AKTIF_LUNAS' ? 'LUNAS' : 'KUNCI' }}</td>
           </tr>
         }
       </tbody>
@@ -3580,13 +3484,15 @@
                 <thead>
                   <tr class="bg-slate-900 text-white uppercase text-[10px] tracking-wider">
                     <th class="p-3 text-center w-14">Rank</th>
-                    <th class="p-3">Nama Peserta</th>
+                    <th class="p-3">Token & Tgl Ujian (WIB)</th>
+                    <th class="p-3">Nama Peserta & Wali</th>
                     <th class="p-3">Asal Sekolah & Kota</th>
                     <th class="p-3">Kategori</th>
                     <th class="p-3">Babak & Mapel</th>
                     <th class="p-3 text-center">Durasi</th>
                     <th class="p-3 text-center">Benar/Salah</th>
-                    <th class="p-3 text-center">Nilai</th>
+                    <th class="p-3 text-center">Nilai & Status</th>
+                    <th class="p-3 text-center">Tiket</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-200">
@@ -3610,8 +3516,18 @@
                           <span class="text-slate-600 font-bold">{{ rank }}</span>
                         }
                       </td>
+                      <td class="p-3 font-mono text-[10px] text-slate-700 whitespace-nowrap">
+                        <b class="text-blue-900">{{ r.tokenAkses }}</b><br>
+                        <span class="font-sans text-[10px] text-slate-500">{{ r.waktuUjianWib }}</span>
+                      </td>
                       <td class="p-3">
                         <b class="text-slate-900 uppercase font-bold">{{ r.namaAnak }}</b>
+                        @if (r.nisn && r.nisn !== '-') {
+                          <span class="block text-[10px] font-mono text-slate-600">NISN: {{ r.nisn }}</span>
+                        }
+                        @if (r.namaWali && r.namaWali !== '-') {
+                          <span class="block text-[10px] text-slate-500">{{ r.namaWali }} • {{ r.noWa }}</span>
+                        }
                       </td>
                       <td class="p-3">
                         <span class="font-semibold text-slate-800">{{ r.namaSekolah }}</span><br>
@@ -3622,16 +3538,36 @@
                         <b class="text-blue-900">{{ r.jenisUjian }}</b><br>
                         <span class="text-[10px] text-slate-600 font-medium">{{ r.mataPelajaran }}</span>
                       </td>
-                      <td class="p-3 text-center font-mono text-[11px] text-slate-600">{{ formatSeconds(r.waktuDetik) }}</td>
+                      <td class="p-3 text-center font-mono text-[11px] text-slate-600">
+                        {{ r.durasiLabel }}
+                        @if (r.pelanggaranTabCount > 0) {
+                          <span class="block text-[9px] text-rose-600 font-bold">Tab: {{ r.pelanggaranTabCount }}x</span>
+                        }
+                      </td>
                       <td class="p-3 text-center font-bold">
                         <span class="text-emerald-700">{{ r.totalBenar }}B</span> / 
                         <span class="text-rose-600">{{ r.totalSalah }}S</span>
                       </td>
-                      <td class="p-3 text-center font-black text-sm text-blue-950">{{ r.nilaiAkhir }}</td>
+                      <td class="p-3 text-center font-black text-sm text-blue-950">
+                        {{ r.nilaiAkhir }}
+                        <span [class]="r.isLolos ? 'block text-[9px] font-extrabold text-emerald-700' : 'block text-[9px] font-extrabold text-rose-600'">
+                          {{ r.statusLolosLabel }}
+                        </span>
+                        @if (r.predikatFinal) {
+                          <span class="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-extrabold">
+                            {{ r.predikatFinal }}
+                          </span>
+                        }
+                      </td>
+                      <td class="p-3 text-center">
+                        <span [class]="'inline-block px-2 py-0.5 rounded-full text-[9px] font-extrabold ' + (r.statusTiketFinal === 'AKTIF_LUNAS' ? 'bg-emerald-100 text-emerald-800 border border-emerald-300' : 'bg-rose-100 text-rose-800 border border-rose-300')">
+                          {{ r.statusTiketFinal === 'AKTIF_LUNAS' ? 'LUNAS' : 'KUNCI' }}
+                        </span>
+                      </td>
                     </tr>
                   } @empty {
                     <tr>
-                      <td colspan="8" class="p-8 text-center text-slate-400 font-bold">
+                      <td colspan="10" class="p-8 text-center text-slate-400 font-bold">
                         Tidak ada data hasil untuk ditampilkan.
                       </td>
                     </tr>
@@ -4202,7 +4138,7 @@
 
           <!-- Alamat Lengkap -->
           <div class="sm:col-span-2">
-            <label class="font-bold block mb-1 text-slate-800">5. Alamat Lengkap Tempat Tinggal *</label>
+            <label class="font-bold block mb-1 text-slate-800">5. Alamat Lengkap Tempat Tinggal (Opsional)</label>
             <textarea formControlName="alamat" rows="2" placeholder="Alamat jalan, nomor, RT/RW, kelurahan, kecamatan..." class="w-full px-3.5 py-2 rounded-xl border border-slate-300 font-medium text-slate-900 focus:ring-2 focus:ring-blue-500"></textarea>
           </div>
 
@@ -4219,6 +4155,9 @@
               <option value="KATEGORI A (PAUD/TK)">KATEGORI A (PAUD/TK)</option>
               <option value="KATEGORI B (SD/MI)">KATEGORI B (SD/MI)</option>
               <option value="KATEGORI C (SMP/MTs)">KATEGORI C (SMP/MTs)</option>
+              @if (editStudentExtraKategori()) {
+                <option [value]="editStudentExtraKategori()">{{ editStudentExtraKategori() }}</option>
+              }
             </select>
           </div>
 
@@ -4620,8 +4559,8 @@
           <button type="button" (click)="closeSchoolRegisterModal()" class="px-5 py-2.5 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 font-extrabold cursor-pointer">
             Batal
           </button>
-          <button type="button" (click)="submitSchoolRegister()" class="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold shadow-lg cursor-pointer flex items-center gap-2">
-            <i class="fa-solid fa-check"></i> Daftarkan Siswa Sekolah & Terbitkan Token
+          <button type="button" [disabled]="isSubmittingSchoolReg()" (click)="submitSchoolRegister()" class="px-6 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-extrabold shadow-lg cursor-pointer flex items-center gap-2">
+            <i class="fa-solid fa-check"></i> {{ isSubmittingSchoolReg() ? 'Memproses Pendaftaran...' : 'Daftarkan Siswa Sekolah & Terbitkan Token' }}
           </button>
         </div>
       </div>
@@ -4718,6 +4657,29 @@
         </label>
       </div>
 
+      <div class="p-4 rounded-2xl bg-rose-50 border border-rose-200 space-y-2.5">
+        <div class="flex items-start justify-between gap-3">
+          <div class="space-y-1">
+            <span class="font-extrabold uppercase text-rose-900 flex items-center gap-1.5">
+              <mat-icon class="!text-[16px] !w-4 !h-4 text-rose-700">delete_sweep</mat-icon>
+              Hapus Semua Peserta & Cache
+            </span>
+            <p class="text-rose-800/90 leading-relaxed">
+              Mengosongkan seluruh cache sistem, data peserta, dan hasil pengerjaan peserta. Bank soal ({{ adminQuestions().length }} butir) tetap aman dan tidak dihapus.
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          data-testid="btn-purge-participants-cache"
+          [disabled]="isPurgingParticipants() || isRestoringBackup()"
+          (click)="triggerPurgeParticipantsAndCache()"
+          class="w-full py-2.5 px-3 rounded-xl bg-rose-700 hover:bg-rose-800 disabled:opacity-60 text-white font-bold shadow-sm flex items-center justify-center gap-1.5 cursor-pointer transition-colors">
+          <mat-icon class="!text-[18px] !w-[18px] !h-[18px]">{{ isPurgingParticipants() ? 'hourglass_top' : 'delete_sweep' }}</mat-icon>
+          {{ isPurgingParticipants() ? 'Membersihkan Data & Cache...' : 'Hapus Peserta & Cache' }}
+        </button>
+      </div>
+
       <div class="text-right pt-2">
         <button type="button" (click)="closeBackupModal()" class="px-5 py-2.5 rounded-xl bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold cursor-pointer">
           Tutup
@@ -4779,13 +4741,16 @@
       </div>
 
       <!-- Public Table: Strictly ONLY ALLOWED COLUMNS (No sensitive data) -->
-      <div class="p-3 sm:p-6 overflow-y-auto flex-1 min-h-0">
+      <div
+        data-testid="public-winners-scroll-body"
+        [class]="publicWinnersMobileView() === 'card' ? 'p-2.5 sm:p-6 flex-1 min-h-0 overflow-y-auto overflow-x-hidden' : 'p-2.5 sm:p-6 flex-1 min-h-0 flex flex-col overflow-y-auto overflow-x-hidden'"
+      >
         <!-- Mobile Helper Bar: Scroll Cue & Tabel/Ringkas Toggle -->
-        <div class="flex md:hidden items-center justify-between gap-2 mb-2.5 px-3 py-2 rounded-xl bg-blue-50 border border-blue-200 text-[11px] text-blue-950">
+        <div class="flex md:hidden items-center justify-between gap-2 mb-2 px-3 py-2 rounded-xl bg-blue-50 border border-blue-200 text-[11px] text-blue-950 shrink-0">
           @if (publicWinnersMobileView() === 'table') {
             <span class="font-bold flex items-center gap-1.5 leading-tight">
-              <i class="fa-solid fa-arrows-left-right text-blue-600 shrink-0"></i>
-              <span>Geser tabel ke kiri/kanan untuk melihat semua kolom</span>
+              <i class="fa-solid fa-up-down-left-right text-blue-600 shrink-0"></i>
+              <span>Geser kiri/kanan &amp; atas/bawah pada tabel</span>
             </span>
           } @else {
             <span class="font-bold flex items-center gap-1.5 leading-tight">
@@ -4809,19 +4774,22 @@
           </div>
         </div>
 
-        <!-- Full Intact Table View (Always visible on md+, default on mobile with full horizontal scroll) -->
-        <div [class]="publicWinnersMobileView() === 'card' ? 'hidden md:block border border-slate-200 rounded-2xl overflow-x-auto overscroll-x-contain shadow-xs bg-white' : 'block border border-slate-200 rounded-2xl overflow-x-auto overscroll-x-contain shadow-xs bg-white'">
-          <table class="w-full min-w-[760px] text-[11px] sm:text-xs text-left border-collapse">
-            <thead class="bg-slate-900 text-white text-[10px] sm:text-[11px] uppercase font-black sticky top-0 z-10">
+        <!-- Full Intact Table View (Unified 2D Scroll: Left/Right + Up/Down with sticky thead) -->
+        <div
+          data-testid="public-winners-table-scroll"
+          [class]="publicWinnersMobileView() === 'card' ? 'hidden md:block flex-1 min-h-[240px] w-full max-w-full border border-slate-200 rounded-2xl shadow-xs bg-white mobile-2d-scroll' : 'block flex-1 min-h-[240px] w-full max-w-full border border-slate-200 rounded-2xl shadow-xs bg-white mobile-2d-scroll'"
+        >
+          <table class="w-max min-w-[820px] md:min-w-full text-[11px] sm:text-xs text-left border-collapse">
+            <thead class="bg-slate-900 text-white text-[10px] sm:text-[11px] uppercase font-black sticky top-0 z-20">
               <tr>
-                <th class="px-2.5 py-3 sm:p-3 text-center w-11 whitespace-nowrap">No</th>
-                <th class="px-3 py-3 sm:p-3 whitespace-nowrap min-w-[155px]">Nama Peserta</th>
-                <th class="px-3 py-3 sm:p-3 whitespace-nowrap min-w-[150px]">Asal Sekolah</th>
-                <th class="px-3 py-3 sm:p-3 whitespace-nowrap">Kategori Jenjang</th>
-                <th class="px-3 py-3 sm:p-3 whitespace-nowrap">Mata Pelajaran</th>
-                <th class="px-3 py-3 sm:p-3 whitespace-nowrap">Babak</th>
-                <th class="px-2.5 py-3 sm:p-3 text-center whitespace-nowrap">Nilai Akhir</th>
-                <th class="px-3 py-3 sm:p-3 text-center whitespace-nowrap">Status Kelulusan</th>
+                <th class="bg-slate-900 px-2.5 py-3 sm:p-3 text-center w-11 whitespace-nowrap">No</th>
+                <th class="bg-slate-900 px-3 py-3 sm:p-3 whitespace-nowrap min-w-[165px]">Nama Peserta</th>
+                <th class="bg-slate-900 px-3 py-3 sm:p-3 whitespace-nowrap min-w-[165px]">Asal Sekolah</th>
+                <th class="bg-slate-900 px-3 py-3 sm:p-3 whitespace-nowrap">Kategori Jenjang</th>
+                <th class="bg-slate-900 px-3 py-3 sm:p-3 whitespace-nowrap">Mata Pelajaran</th>
+                <th class="bg-slate-900 px-3 py-3 sm:p-3 whitespace-nowrap">Babak</th>
+                <th class="bg-slate-900 px-2.5 py-3 sm:p-3 text-center whitespace-nowrap">Nilai Akhir</th>
+                <th class="bg-slate-900 px-3 py-3 sm:p-3 text-center whitespace-nowrap">Status Kelulusan</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100">
@@ -4895,13 +4863,6 @@
       <div class="px-6 py-3 bg-slate-100 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
         <span class="text-slate-500 font-medium">Menampilkan {{ publicFilteredResults().length }} data hasil resmi terverifikasi.</span>
         <div class="flex flex-wrap items-center gap-2">
-          <a
-            href="/api/knowledge-base/wa-cs-ai/panduan-cek-lolos-juara.pdf?download=1"
-            download="Knowledge_Base_WA_CS_AI_Panduan_Cek_Lolos_Penyisihan_Juara_OSN_2026.pdf"
-            data-testid="public-download-lolos-guide-btn"
-            class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold inline-flex items-center gap-1.5 cursor-pointer transition">
-            <i class="fa-solid fa-file-pdf"></i> Unduh PDF Panduan Cek Lolos &amp; Juara
-          </a>
           <a [attr.href]="puspresnasAppUrl() || '#puspresnas-app'" [attr.target]="puspresnasAppUrl() ? '_blank' : null" rel="noopener noreferrer" (click)="handleOpenPuspresnasApp($event)" class="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-extrabold inline-flex items-center gap-1.5 cursor-pointer">
             <i class="fa-solid fa-certificate"></i> Cek Sertifikat Puspresnas
           </a>
@@ -6091,174 +6052,6 @@
   </div>
 }
 
-<!-- ========================================================================
-     MODAL 24: PREVIEW PDF KNOWLEDGE BASE WA CS AI (KHUSUS ADMIN)
-========================================================================= -->
-@if (showKnowledgePreviewModal()) {
-  <div data-testid="kb-preview-modal" class="fixed inset-0 z-[995] bg-slate-950/85 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
-    <div class="bg-white rounded-2xl w-full max-w-6xl h-[92vh] shadow-2xl border border-slate-200 flex flex-col overflow-hidden">
-      <!-- Top Bar -->
-      <div class="px-5 py-3.5 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-3 shrink-0">
-        <div class="min-w-0">
-          <p class="text-[11px] text-slate-400 font-medium">Preview Dokumen Knowledge Base WA CS AI</p>
-          <h3 class="text-sm font-black truncate">
-            {{ knowledgePreviewData()?.title || getKnowledgePreviewFallbackTitle(activeKnowledgePreviewId()) }}
-          </h3>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2 shrink-0">
-          <div class="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-800">
-            <button
-              type="button"
-              data-testid="kb-preview-switch-final"
-              (click)="switchKnowledgePreviewDoc('pendaftaran-final')"
-              [class]="activeKnowledgePreviewId() === 'pendaftaran-final' ? 'px-3 py-1.5 rounded-lg bg-white text-slate-900 text-xs font-extrabold whitespace-nowrap cursor-pointer' : 'px-3 py-1.5 rounded-lg text-slate-300 hover:text-white text-xs font-bold whitespace-nowrap cursor-pointer'">
-              1. Pendaftaran &amp; Final
-            </button>
-            <button
-              type="button"
-              data-testid="kb-preview-switch-puspresnas"
-              (click)="switchKnowledgePreviewDoc('pembayaran-exclusive-puspresnas')"
-              [class]="activeKnowledgePreviewId() === 'pembayaran-exclusive-puspresnas' ? 'px-3 py-1.5 rounded-lg bg-white text-slate-900 text-xs font-extrabold whitespace-nowrap cursor-pointer' : 'px-3 py-1.5 rounded-lg text-slate-300 hover:text-white text-xs font-bold whitespace-nowrap cursor-pointer'">
-              2. Exclusive Puspresnas
-            </button>
-            <button
-              type="button"
-              data-testid="kb-preview-switch-lolos-juara"
-              (click)="switchKnowledgePreviewDoc('panduan-cek-lolos-juara')"
-              [class]="activeKnowledgePreviewId() === 'panduan-cek-lolos-juara' ? 'px-3 py-1.5 rounded-lg bg-white text-slate-900 text-xs font-extrabold whitespace-nowrap cursor-pointer' : 'px-3 py-1.5 rounded-lg text-slate-300 hover:text-white text-xs font-bold whitespace-nowrap cursor-pointer'">
-              3. Cek Lolos &amp; Juara
-            </button>
-            <button
-              type="button"
-              data-testid="kb-preview-switch-teknis-cbt"
-              (click)="switchKnowledgePreviewDoc('panduan-pendaftaran-login-cbt-anticheat')"
-              [class]="activeKnowledgePreviewId() === 'panduan-pendaftaran-login-cbt-anticheat' ? 'px-3 py-1.5 rounded-lg bg-white text-slate-900 text-xs font-extrabold whitespace-nowrap cursor-pointer' : 'px-3 py-1.5 rounded-lg text-slate-300 hover:text-white text-xs font-bold whitespace-nowrap cursor-pointer'">
-              4. Teknis CBT &amp; Anti-Cheat
-            </button>
-            <button
-              type="button"
-              data-testid="kb-preview-switch-sekolah-sertifikat"
-              (click)="switchKnowledgePreviewDoc('kemitraan-sekolah-esertifikat-bonus-privasi')"
-              [class]="activeKnowledgePreviewId() === 'kemitraan-sekolah-esertifikat-bonus-privasi' ? 'px-3 py-1.5 rounded-lg bg-white text-slate-900 text-xs font-extrabold whitespace-nowrap cursor-pointer' : 'px-3 py-1.5 rounded-lg text-slate-300 hover:text-white text-xs font-bold whitespace-nowrap cursor-pointer'">
-              5. Sekolah, Sertifikat &amp; UU PDP
-            </button>
-          </div>
-
-          <button
-            type="button"
-            (click)="downloadKnowledgeBasePdf(activeKnowledgePreviewId())"
-            class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-extrabold whitespace-nowrap cursor-pointer flex items-center gap-1.5">
-            <i class="fa-solid fa-file-arrow-down"></i> Unduh PDF
-          </button>
-
-          <button
-            type="button"
-            data-testid="kb-preview-close-btn"
-            (click)="closeKnowledgeBasePreview()"
-            aria-label="Tutup preview PDF"
-            class="w-9 h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold cursor-pointer">
-            ✕
-          </button>
-        </div>
-      </div>
-
-      <!-- Toolbar -->
-      <div class="px-5 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0 text-xs">
-        <div class="flex items-center gap-2">
-          @if (knowledgePreviewData(); as prev) {
-            <span class="font-bold text-slate-700 tabular-nums">
-              {{ prev.docCode }} · Total {{ prev.pageCount }} Halaman
-            </span>
-          }
-        </div>
-
-        <div class="flex flex-wrap items-center gap-2">
-          @if (knowledgePreviewData(); as prev) {
-            @if (knowledgePreviewViewMode() === 'single') {
-              <div class="flex items-center gap-1">
-                <button
-                  type="button"
-                  (click)="stepKnowledgePreviewPage(-1)"
-                  [disabled]="knowledgePreviewPageIndex() <= 0"
-                  class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 font-bold text-slate-700 cursor-pointer">
-                  ←
-                </button>
-                <span class="px-2 font-bold text-slate-800 tabular-nums">
-                  Hal. {{ knowledgePreviewPageIndex() + 1 }} / {{ prev.pageCount }}
-                </span>
-                <button
-                  type="button"
-                  (click)="stepKnowledgePreviewPage(1)"
-                  [disabled]="knowledgePreviewPageIndex() >= prev.pageCount - 1"
-                  class="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 font-bold text-slate-700 cursor-pointer">
-                  →
-                </button>
-              </div>
-            }
-            <div class="flex items-center gap-1 p-0.5 rounded-lg bg-slate-200">
-              <button
-                type="button"
-                (click)="setKnowledgePreviewViewMode('single')"
-                [class]="knowledgePreviewViewMode() === 'single' ? 'px-2.5 py-1 rounded-md bg-white text-slate-900 font-bold shadow-xs cursor-pointer' : 'px-2.5 py-1 rounded-md text-slate-600 font-semibold cursor-pointer'">
-                Per Halaman
-              </button>
-              <button
-                type="button"
-                (click)="setKnowledgePreviewViewMode('all')"
-                [class]="knowledgePreviewViewMode() === 'all' ? 'px-2.5 py-1 rounded-md bg-white text-slate-900 font-bold shadow-xs cursor-pointer' : 'px-2.5 py-1 rounded-md text-slate-600 font-semibold cursor-pointer'">
-                Semua Halaman
-              </button>
-            </div>
-          }
-        </div>
-      </div>
-
-      <!-- Canvas Area -->
-      <div class="flex-1 overflow-y-auto bg-slate-200/80 p-4 sm:p-6 flex flex-col items-center">
-        @if (isLoadingKnowledgePreview()) {
-          <div class="my-auto text-center space-y-3 bg-white px-8 py-8 rounded-2xl border border-slate-200 shadow-sm">
-            <i class="fa-solid fa-spinner animate-spin text-3xl text-slate-900"></i>
-            <p class="text-sm font-bold text-slate-800">Menyiapkan &amp; merender halaman PDF...</p>
-          </div>
-        } @else if (knowledgePreviewError()) {
-          <div class="my-auto max-w-md text-center space-y-3 bg-white p-6 rounded-2xl border border-rose-200">
-            <p class="text-xs font-bold text-rose-700">{{ knowledgePreviewError() }}</p>
-            <button type="button" (click)="openKnowledgeBasePreview(activeKnowledgePreviewId())" class="px-4 py-2 rounded-xl bg-slate-900 text-white text-xs font-bold cursor-pointer">
-              Muat Ulang Preview
-            </button>
-          </div>
-        } @else if (knowledgePreviewData(); as prev) {
-          @if (knowledgePreviewViewMode() === 'single') {
-            <div class="w-full max-w-[780px] bg-white rounded-xl shadow-md border border-slate-300 overflow-hidden">
-              <img
-                [src]="knowledgePreviewActivePageImage()"
-                [alt]="prev.title + ' Halaman ' + (knowledgePreviewPageIndex() + 1)"
-                referrerpolicy="no-referrer"
-                class="w-full h-auto block" />
-            </div>
-          } @else {
-            <div class="w-full max-w-[780px] space-y-5">
-              @for (imgUrl of prev.pages; track $index; let pIdx = $index) {
-                <div class="bg-white rounded-xl shadow-md border border-slate-300 overflow-hidden">
-                  <div class="px-3.5 py-1.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px] font-semibold text-slate-500 tabular-nums">
-                    <span>Halaman {{ pIdx + 1 }} dari {{ prev.pageCount }}</span>
-                    <span>{{ prev.docCode }}</span>
-                  </div>
-                  <img
-                    [src]="imgUrl"
-                    [alt]="prev.title + ' Halaman ' + (pIdx + 1)"
-                    referrerpolicy="no-referrer"
-                    class="w-full h-auto block" />
-                </div>
-              }
-            </div>
-          }
-        }
-      </div>
-    </div>
-  </div>
-}
 
 
 

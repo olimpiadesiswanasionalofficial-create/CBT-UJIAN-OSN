@@ -7,6 +7,7 @@ import {
   loadPersistedSnapshotSafe,
   mergePersistedConfigNonDestructive,
   mergePersistedExternalSyncSettingsNonDestructive,
+  removeStalePreRestoreFiles,
   resolveStoreFilePaths,
   writeStoreAtomicWithBackup,
 } from './persistence-utils';
@@ -141,3 +142,38 @@ test('resolveStoreFilePaths honors explicit CBT_STORE_PATH and locates existing 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('loadPersistedSnapshotSafe strips UTF-8 BOM and removeStalePreRestoreFiles cleans legacy pre-restore files only', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cbt-bom-cleanup-test-'));
+  try {
+    const primaryPath = path.join(tmpDir, '.cbt-store.json');
+    const backupPath = path.join(tmpDir, '.cbt-store.backup.json');
+    const stale1 = path.join(tmpDir, '.cbt-store.pre-restore.json');
+    const stale2 = path.join(tmpDir, '.cbt-store.pre-restore.12345.json');
+    const keepFile = path.join(tmpDir, '.cbt-store.keep.json');
+
+    fs.writeFileSync(
+      primaryPath,
+      `\uFEFF${JSON.stringify({ questions: [{ idSoal: 'Q1' }], students: [], results: [] })}`,
+      'utf8'
+    );
+    fs.writeFileSync(stale1, '{}', 'utf8');
+    fs.writeFileSync(stale2, '{}', 'utf8');
+    fs.writeFileSync(keepFile, '{}', 'utf8');
+
+    const loaded = loadPersistedSnapshotSafe(primaryPath, backupPath);
+    assert.equal(loaded.ok, true);
+    if (loaded.ok) {
+      assert.equal((loaded.data['questions'] as any[]).length, 1);
+    }
+
+    const removedCount = removeStalePreRestoreFiles([primaryPath, backupPath]);
+    assert.equal(removedCount, 2);
+    assert.equal(fs.existsSync(stale1), false);
+    assert.equal(fs.existsSync(stale2), false);
+    assert.equal(fs.existsSync(keepFile), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

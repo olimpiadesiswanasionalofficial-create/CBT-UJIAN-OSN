@@ -183,11 +183,11 @@ export function buildAdminSessionCookie(
     'Path=/',
     `Max-Age=${maxAge}`,
     'HttpOnly',
-    'SameSite=None',
-    'Partitioned',
   ];
   if (options.secure) {
-    parts.push('Secure');
+    parts.push('SameSite=None', 'Partitioned', 'Secure');
+  } else {
+    parts.push('SameSite=Lax');
   }
   return parts.join('; ');
 }
@@ -199,11 +199,11 @@ export function clearAdminSessionCookie(options: { secure: boolean }): string {
     'Max-Age=0',
     'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
     'HttpOnly',
-    'SameSite=None',
-    'Partitioned',
   ];
   if (options.secure) {
-    parts.push('Secure');
+    parts.push('SameSite=None', 'Partitioned', 'Secure');
+  } else {
+    parts.push('SameSite=Lax');
   }
   return parts.join('; ');
 }

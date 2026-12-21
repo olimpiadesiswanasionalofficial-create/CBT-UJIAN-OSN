@@ -183,3 +183,49 @@ test('parseAndValidateBackupPayload strips dangerous prototype pollution keys an
     assert.equal(badStudents.code, 'INVALID_SECTION');
   }
 });
+
+test('parseAndValidateBackupPayload strips UTF-8 BOM, unwraps nested envelopes with metadata propagation, and round-trips wipedAt', () => {
+  const exported = buildFullBackupPayload({
+    config: { REKENING_BANK: 'BCA 555-512-4926 A/N ATMA' },
+    questions: [{ idSoal: 'Q-BOM-1', teksSoal: 'Soal BOM' }],
+    students: [],
+    results: [],
+    wipedAt: '2026-12-18T10:00:00.000Z',
+    timestamp: '2026-12-18T10:05:00.000Z',
+  });
+  assert.equal(exported.wipedAt, '2026-12-18T10:00:00.000Z');
+
+  // Leading UTF-8 BOM
+  const bomString = `\uFEFF${JSON.stringify(exported)}`;
+  const resBom = parseAndValidateBackupPayload(bomString);
+  assert.equal(resBom.ok, true);
+  if (resBom.ok) {
+    assert.equal(resBom.summary.totalQuestions, 1);
+    assert.equal(resBom.normalized.wipedAt, '2026-12-18T10:00:00.000Z');
+  }
+
+  // Multi-layer envelope: { status, data: { backup } } with outer metadata propagated down
+  const resNested = parseAndValidateBackupPayload({
+    status: 'success',
+    officialBankVersion: 'atma-outer-v9',
+    deletedStudentKeys: ['tok:OUTER-1'],
+    wipedAt: null,
+    data: {
+      studentRosterVersion: 'roster-mid-v4',
+      backup: {
+        questions: [{ idSoal: 'Q-NEST-1', teksSoal: 'Nested Soal' }],
+        students: [],
+        results: [],
+      },
+    },
+  });
+  assert.equal(resNested.ok, true);
+  if (resNested.ok) {
+    assert.equal(resNested.summary.totalQuestions, 1);
+    assert.equal(resNested.normalized.officialBankVersion, 'atma-outer-v9');
+    assert.equal(resNested.normalized.studentRosterVersion, 'roster-mid-v4');
+    assert.deepEqual(resNested.normalized.deletedStudentKeys, ['tok:OUTER-1']);
+    assert.equal(resNested.normalized.wipedAt, null);
+  }
+});
+

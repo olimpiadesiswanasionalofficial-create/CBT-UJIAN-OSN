@@ -24,6 +24,7 @@ export interface FullBackupPayload {
   deletedStudentKeys: string[];
   externalInfoItems: any[];
   externalSyncSettings?: Record<string, any>;
+  wipedAt?: string | null;
 }
 
 export interface BackupValidationSummary {
@@ -52,6 +53,7 @@ export interface NormalizedRestoreData {
   externalSyncSettings?: Record<string, any>;
   officialBankVersion?: string;
   studentRosterVersion?: string;
+  wipedAt?: string | null;
 }
 
 export type BackupValidationResult =
@@ -105,6 +107,7 @@ export function buildFullBackupPayload(input: {
   externalSyncSettings?: Record<string, any>;
   officialBankVersion?: string;
   studentRosterVersion?: string;
+  wipedAt?: string | null;
   timestamp?: string;
 }): FullBackupPayload {
   const safeConfig = stripDangerousKeys({ ...(input.config || {}), GEMINI_API_KEY: '' });
@@ -118,7 +121,7 @@ export function buildFullBackupPayload(input: {
     ? stripDangerousKeys(input.externalInfoItems)
     : [];
 
-  return {
+  const payload: FullBackupPayload = {
     app: BACKUP_APP_ID,
     version: BACKUP_SCHEMA_VERSION,
     schemaVersion: BACKUP_SCHEMA_VERSION,
@@ -136,6 +139,12 @@ export function buildFullBackupPayload(input: {
     externalInfoItems,
     externalSyncSettings: redactSyncSecrets(input.externalSyncSettings),
   };
+
+  if (input.wipedAt !== undefined) {
+    payload.wipedAt = input.wipedAt === null ? null : String(input.wipedAt).trim() || null;
+  }
+
+  return payload;
 }
 
 export function normalizeRestoredStudentRecord(raw: any, results?: any[]): any {
@@ -176,24 +185,66 @@ export function normalizeRestoredStudentRecord(raw: any, results?: any[]): any {
   };
 }
 
+const ENVELOPE_METADATA_KEYS = [
+  'app',
+  'version',
+  'schemaVersion',
+  'timestamp',
+  'savedAt',
+  'officialBankVersion',
+  'studentRosterVersion',
+  'deletedStudentKeys',
+  'externalInfoItems',
+  'externalSyncSettings',
+  'wipedAt',
+] as const;
+
+function isPlainObject(value: unknown): value is Record<string, any> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasBackupPayloadKeys(obj: Record<string, any>): boolean {
+  return (
+    'students' in obj ||
+    'questions' in obj ||
+    'results' in obj ||
+    'config' in obj ||
+    'wipedAt' in obj ||
+    'backup' in obj ||
+    'data' in obj
+  );
+}
+
 function unwrapBackupEnvelope(obj: Record<string, any>): Record<string, any> {
-  if (obj['backup'] && typeof obj['backup'] === 'object' && !Array.isArray(obj['backup'])) {
-    return obj['backup'] as Record<string, any>;
-  }
-  if (obj['data'] && typeof obj['data'] === 'object' && !Array.isArray(obj['data'])) {
-    const inner = obj['data'] as Record<string, any>;
-    if ('students' in inner || 'questions' in inner || 'results' in inner || 'config' in inner) {
-      return inner;
+  let current: Record<string, any> = obj;
+  for (let depth = 0; depth < 5; depth++) {
+    const next = isPlainObject(current['backup'])
+      ? (current['backup'] as Record<string, any>)
+      : isPlainObject(current['data']) && hasBackupPayloadKeys(current['data'] as Record<string, any>)
+        ? (current['data'] as Record<string, any>)
+        : null;
+    if (!next) break;
+
+    const merged: Record<string, any> = { ...next };
+    for (const key of ENVELOPE_METADATA_KEYS) {
+      if (
+        (!(key in merged) || merged[key] === undefined) &&
+        key in current &&
+        current[key] !== undefined
+      ) {
+        merged[key] = current[key];
+      }
     }
+    current = merged;
   }
-  return obj;
+  return current;
 }
 
 export function parseAndValidateBackupPayload(rawInput: unknown): BackupValidationResult {
   let parsed: unknown = rawInput;
 
   if (typeof rawInput === 'string') {
-    const trimmed = rawInput.trim();
+    const trimmed = rawInput.replace(/^\uFEFF/, '').trim();
     if (!trimmed || trimmed === 'undefined' || trimmed === 'null') {
       return {
         ok: false,
@@ -352,6 +403,14 @@ export function parseAndValidateBackupPayload(rawInput: unknown): BackupValidati
       studentRosterVersion:
         typeof candidate['studentRosterVersion'] === 'string' && candidate['studentRosterVersion'].trim()
           ? candidate['studentRosterVersion'].trim()
+          : undefined,
+      wipedAt:
+        'wipedAt' in candidate
+          ? candidate['wipedAt'] === null
+            ? null
+            : typeof candidate['wipedAt'] === 'string' && candidate['wipedAt'].trim()
+              ? candidate['wipedAt'].trim()
+              : undefined
           : undefined,
     },
   };

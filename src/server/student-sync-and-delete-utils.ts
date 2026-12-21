@@ -232,6 +232,7 @@ export function syncResultsWithStudentsAuthoritative(
       namaWali: stu.namaWali || r.namaWali,
       noWa: stu.noWa || r.noWa,
       kategoriKelas: stu.kategoriKelas || r.kategoriKelas,
+      ...(stu.nisn || r.nisn ? { nisn: stu.nisn || r.nisn } : {}),
       statusTiketFinal: liveStatus,
       ...(liveAward
         ? { predikatJuara: liveAward, predikatJuaraAdmin: liveAward }

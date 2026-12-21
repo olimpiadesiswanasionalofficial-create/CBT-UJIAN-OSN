@@ -45,7 +45,7 @@ export function normalizeStudentNameForDedup(name: unknown): string {
   let raw = String(name ?? '').trim().toUpperCase();
   if (!raw || raw === '-') return '';
   raw = raw.replace(/\(\s*MANUAL\s+WA\s*\)/gi, ' ');
-  raw = raw.replace(/[-–—]?\s*NO\.?\s*WA\s*[:\-]?\s*[+\d\s\-().]+/gi, ' ');
+  raw = raw.replace(/[-–—]?\s*NO\.?\s*WA\s*[:-]?\s*[+\d\s\-().]+/gi, ' ');
   raw = raw.replace(/\(([^)]*(MATEMATIKA|IPA|SAINS|BAHASA\s+INDONESIA|BAHASA\s+INGGRIS|IPS)[^)]*)\)/gi, ' ');
   raw = raw.replace(/['’`]/g, '');
   raw = raw.replace(/[^A-Z0-9]+/g, ' ');

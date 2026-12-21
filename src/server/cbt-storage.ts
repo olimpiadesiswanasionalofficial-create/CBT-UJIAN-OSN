@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { GoogleGenAI } from '@google/genai';
 import {
@@ -14,6 +15,7 @@ import {
   buildExternalExportPayload,
   buildExternalInfoItems,
   buildSyncedSourceBreakdown,
+  ensureStudentPerMapelMaps,
   mapStudentsToExternalParticipants,
   mapUnexaminedParticipantsForBot,
   mergeIncomingExternalParticipants,
@@ -24,13 +26,13 @@ import {
   normalizeExternalSyncUrl,
   normalizeInboundHandoverPayload,
   sanitizeResultsForExternalSync,
-  syncStudentExamUsageFromResults,
 } from './sync-mapper';
 import { externalSyncClient } from './external-sync';
 import {
   loadPersistedSnapshotSafe,
   mergePersistedConfigNonDestructive,
   mergePersistedExternalSyncSettingsNonDestructive,
+  removeStalePreRestoreFiles,
   resolveStoreFilePaths,
   writeStoreAtomicWithBackup,
 } from './persistence-utils';
@@ -197,6 +199,8 @@ export interface ExamResult {
   detailJawabanJson?: string;
   namaWali?: string;
   noWa?: string;
+  nisn?: string;
+  clientSubmissionId?: string;
   statusTiketFinal?: string;
   predikatJuara?: string;
   predikatJuaraAdmin?: string;
@@ -355,6 +359,17 @@ export function fisherYatesShuffle<T>(array: T[]): T[] {
   return arr;
 }
 
+export interface CbtSyncState {
+  revision: number;
+  cacheEpoch: number;
+  updatedAt: string;
+  lastMutationReason: string;
+  wipedAt: string | null;
+  totalStudents: number;
+  totalResults: number;
+  totalQuestions: number;
+}
+
 class CbtStorageService {
   private config: SystemConfig = { ...DEFAULT_CONFIG };
   private questions: Question[] = [...INITIAL_QUESTIONS];
@@ -364,6 +379,12 @@ class CbtStorageService {
   private externalSyncSettings: ExternalSyncSettings = externalSyncClient.getDefaultSettings();
   private officialBankVersion = OFFICIAL_BANK_VERSION;
   private studentRosterVersion = OFFICIAL_STUDENT_ROSTER_VERSION;
+  private revision = 1;
+  private cacheEpoch = 1;
+  private updatedAt = new Date().toISOString();
+  private lastMutationReason = 'init';
+  private wipedAt: string | null = null;
+  private syncListeners = new Set<(state: CbtSyncState) => void>();
   private dataFilePath: string;
   private backupFilePath: string;
   private mirrorFilePaths: string[];
@@ -380,7 +401,65 @@ class CbtStorageService {
     this.dataFilePath = resolved.primaryPath;
     this.backupFilePath = resolved.backupPath;
     this.mirrorFilePaths = resolved.mirrorPaths;
+    removeStalePreRestoreFiles([this.dataFilePath, this.backupFilePath, ...this.mirrorFilePaths]);
     this.loadFromFile();
+  }
+
+  public subscribeSyncEvents(listener: (state: CbtSyncState) => void): () => void {
+    this.syncListeners.add(listener);
+    return () => {
+      this.syncListeners.delete(listener);
+    };
+  }
+
+  public getSyncState(): CbtSyncState {
+    return {
+      revision: this.revision,
+      cacheEpoch: this.cacheEpoch,
+      updatedAt: this.updatedAt,
+      lastMutationReason: this.lastMutationReason,
+      wipedAt: this.wipedAt,
+      totalStudents: this.students.length,
+      totalResults: this.results.length,
+      totalQuestions: this.questions.length,
+    };
+  }
+
+  private emitSyncEvent() {
+    const snapshot = this.getSyncState();
+    for (const listener of this.syncListeners) {
+      try {
+        listener(snapshot);
+      } catch {
+        // Isolate listener failures
+      }
+    }
+  }
+
+  private commitMutation(
+    reason: string,
+    opts?: {
+      bumpCacheEpoch?: boolean;
+      clearWiped?: boolean;
+      pushEvent?: string;
+      subsetTokens?: string[];
+      skipPush?: boolean;
+    }
+  ) {
+    if (opts?.clearWiped) {
+      this.wipedAt = null;
+    }
+    this.revision = Math.max(1, this.revision + 1);
+    if (opts?.bumpCacheEpoch) {
+      this.cacheEpoch = Math.max(1, this.cacheEpoch + 1);
+    }
+    this.updatedAt = new Date().toISOString();
+    this.lastMutationReason = reason;
+    this.saveToFile();
+    this.emitSyncEvent();
+    if (!opts?.skipPush && opts?.pushEvent) {
+      void this.triggerRealtimeSyncPush(opts.pushEvent, opts.subsetTokens);
+    }
   }
 
   private getFileMtimeMs(filePath: string): number {
@@ -389,6 +468,18 @@ class CbtStorageService {
     } catch {
       return 0;
     }
+  }
+
+  private getMaxStoreMtimeMs(): number {
+    const candidates = [this.dataFilePath, this.backupFilePath, ...this.mirrorFilePaths];
+    let maxMtime = 0;
+    for (const filePath of candidates) {
+      const mtime = this.getFileMtimeMs(filePath);
+      if (mtime > maxMtime) {
+        maxMtime = mtime;
+      }
+    }
+    return maxMtime;
   }
 
   private parseSortableTimestampMs(val: unknown): number {
@@ -422,9 +513,10 @@ class CbtStorageService {
   }
 
   public reloadIfExternalFileChanged() {
-    const diskMtime = this.getFileMtimeMs(this.dataFilePath);
+    const diskMtime = this.getMaxStoreMtimeMs();
     if (diskMtime > 0 && diskMtime > this.lastKnownStoreMtimeMs + 5) {
       this.loadFromFile();
+      this.emitSyncEvent();
     }
   }
 
@@ -440,6 +532,26 @@ class CbtStorageService {
         const wasPreviouslyInitialized = parsed['db_initialized'] === true;
         this.initializedFromExistingStore = wasPreviouslyInitialized;
 
+        const rawWipedAt = parsed['wipedAt'];
+        this.wipedAt = typeof rawWipedAt === 'string' && rawWipedAt.trim() ? rawWipedAt.trim() : null;
+
+        const rawRev = Number(parsed['revision']);
+        if (Number.isFinite(rawRev) && rawRev >= 1) {
+          this.revision = Math.floor(rawRev);
+        }
+        const rawEpoch = Number(parsed['cacheEpoch']);
+        if (Number.isFinite(rawEpoch) && rawEpoch >= 1) {
+          this.cacheEpoch = Math.floor(rawEpoch);
+        }
+        if (typeof parsed['updatedAt'] === 'string' && parsed['updatedAt'].trim()) {
+          this.updatedAt = parsed['updatedAt'].trim();
+        } else if (typeof parsed['savedAt'] === 'string' && parsed['savedAt'].trim()) {
+          this.updatedAt = parsed['savedAt'].trim();
+        }
+        if (typeof parsed['lastMutationReason'] === 'string' && parsed['lastMutationReason'].trim()) {
+          this.lastMutationReason = parsed['lastMutationReason'].trim();
+        }
+
         if (parsed['config'] && typeof parsed['config'] === 'object') {
           this.config = mergePersistedConfigNonDestructive(DEFAULT_CONFIG, parsed['config']);
         }
@@ -451,9 +563,11 @@ class CbtStorageService {
         }
         if (
           Array.isArray(parsed['students']) &&
-          (parsed['students'].length > 0 || wasPreviouslyInitialized)
+          (parsed['students'].length > 0 || wasPreviouslyInitialized || this.wipedAt !== null)
         ) {
           this.students = parsed['students'] as Student[];
+        } else if (this.wipedAt !== null) {
+          this.students = [];
         }
         if (Array.isArray(parsed['externalInfoItems'])) {
           this.externalInfoItems = parsed['externalInfoItems'] as ExternalInfoItem[];
@@ -486,6 +600,8 @@ class CbtStorageService {
               nilaiAkhir: Math.round((benar / TOTAL_SOAL_TAMPIL) * 100),
             };
           });
+        } else if (this.wipedAt !== null) {
+          this.results = [];
         }
 
         if (Array.isArray(parsed['deletedStudentKeys'])) {
@@ -503,7 +619,10 @@ class CbtStorageService {
         const savedRosterVersion =
           typeof parsed['studentRosterVersion'] === 'string' ? parsed['studentRosterVersion'].trim() : '';
         let rosterMigrated = false;
-        if (savedRosterVersion !== OFFICIAL_STUDENT_ROSTER_VERSION) {
+        if (this.wipedAt !== null) {
+          // Database was intentionally purged by admin: never auto-reseed participants or results across restarts
+          this.studentRosterVersion = OFFICIAL_STUDENT_ROSTER_VERSION;
+        } else if (savedRosterVersion !== OFFICIAL_STUDENT_ROSTER_VERSION) {
           const upgraded = mergeRekapMasterSnapshotNonDestructive(
             this.students,
             this.results,
@@ -541,7 +660,7 @@ class CbtStorageService {
         if (rosterMigrated) {
           this.saveToFile();
         } else {
-          this.lastKnownStoreMtimeMs = this.getFileMtimeMs(this.dataFilePath);
+          this.lastKnownStoreMtimeMs = this.getMaxStoreMtimeMs();
         }
       } else {
         this.initializedFromExistingStore = false;
@@ -566,6 +685,11 @@ class CbtStorageService {
         db_initialized: true,
         officialBankVersion: this.officialBankVersion,
         studentRosterVersion: this.studentRosterVersion,
+        revision: this.revision,
+        cacheEpoch: this.cacheEpoch,
+        updatedAt: this.updatedAt,
+        lastMutationReason: this.lastMutationReason,
+        wipedAt: this.wipedAt,
         savedAt: new Date().toISOString(),
         config: safeConfig,
         questions: this.questions,
@@ -581,7 +705,7 @@ class CbtStorageService {
         payload,
         this.mirrorFilePaths
       );
-      this.lastKnownStoreMtimeMs = this.getFileMtimeMs(this.dataFilePath) || Date.now();
+      this.lastKnownStoreMtimeMs = this.getMaxStoreMtimeMs() || Date.now();
     } catch {
       // If disk is readonly, in-memory remains valid
     }
@@ -596,9 +720,13 @@ class CbtStorageService {
   }
 
   public getPublicConfig() {
+    this.reloadIfExternalFileChanged();
     return {
       status: 'success',
       serverTimeISO: new Date().toISOString(),
+      syncRevision: this.revision,
+      cacheEpoch: this.cacheEpoch,
+      updatedAt: this.updatedAt,
       puspresnasAppName: PUSPRESNAS_APP_NAME,
       puspresnasAppUrl: this.getPuspresnasAppUrl(),
       config: {
@@ -621,11 +749,45 @@ class CbtStorageService {
     };
   }
 
+  public getPublicWinnersPayload() {
+    this.reloadIfExternalFileChanged();
+    const sorted = [...this.results].sort((a, b) => {
+      const tA = this.parseSortableTimestampMs(a.timestamp);
+      const tB = this.parseSortableTimestampMs(b.timestamp);
+      if (tB !== tA) return tB - tA;
+      return String(b.idHasil || '').localeCompare(String(a.idHasil || ''));
+    });
+
+    const winners = sorted.map((r) => {
+      const score = Number(r.nilaiAkhir) || 0;
+      const isLolos = score >= 70;
+      return {
+        namaAnak: r.namaAnak,
+        namaSekolah: r.namaSekolah,
+        kategoriKelas: r.kategoriKelas,
+        mataPelajaran: r.mataPelajaran,
+        jenisUjian: r.jenisUjian,
+        nilaiAkhir: score,
+        isLolos,
+        statusLolos: isLolos ? 'LOLOS (MEMENUHI SYARAT)' : 'GAGAL LOLOS (NILAI < 70)',
+      };
+    });
+
+    return {
+      status: 'success',
+      syncRevision: this.revision,
+      cacheEpoch: this.cacheEpoch,
+      updatedAt: this.updatedAt,
+      total: winners.length,
+      winners,
+    };
+  }
+
   public updateConfig(newValues: Partial<SystemConfig>) {
+    this.reloadIfExternalFileChanged();
     const nextGeminiKey = newValues.GEMINI_API_KEY?.trim() ? newValues.GEMINI_API_KEY.trim() : this.config.GEMINI_API_KEY;
     this.config = { ...this.config, ...newValues, GEMINI_API_KEY: nextGeminiKey };
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('jadwal_baru');
+    this.commitMutation('jadwal_baru', { bumpCacheEpoch: true, pushEvent: 'jadwal_baru' });
     return { ...this.config, GEMINI_API_KEY: '' };
   }
 
@@ -695,6 +857,11 @@ class CbtStorageService {
 
     return {
       status: 'success',
+      syncRevision: this.revision,
+      cacheEpoch: this.cacheEpoch,
+      updatedAt: this.updatedAt,
+      lastMutationReason: this.lastMutationReason,
+      wipedAt: this.wipedAt,
       results: normalizedResults,
       students: sortedStudents,
       questions: this.questions.map((q, i) => ({ ...q, rowIndex: i + 2 })),
@@ -851,15 +1018,33 @@ class CbtStorageService {
 
   public registerBatch(wali: any, anakList: any[]) {
     this.reloadIfExternalFileChanged();
+    if (!Array.isArray(anakList) || anakList.length === 0) {
+      return {
+        status: 'error',
+        message: 'Minimal 1 data peserta harus diisi sebelum mendaftar.',
+        cards: []
+      };
+    }
+
+    const cleanWali = wali && typeof wali === 'object' ? wali : {};
+    const validAnak = anakList.filter((a) => a && typeof a === 'object' && String(a.nama || '').trim().length > 0);
+    if (validAnak.length === 0) {
+      return {
+        status: 'error',
+        message: 'Nama Lengkap Peserta wajib diisi dengan benar.',
+        cards: []
+      };
+    }
+
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
     const nowIso = new Date().toISOString();
     const batas = Number(this.config.BATAS_KUOTA_UJIAN) || 2;
     const cards: any[] = [];
 
-    const existingTokens = new Set(this.students.map(s => s.tokenAkses.toUpperCase()));
+    const existingTokens = new Set(this.students.map(s => String(s.tokenAkses || '').toUpperCase()));
+    const existingIds = new Set(this.students.map(s => String(s.idSiswa || '').toUpperCase()));
 
-    for (let i = 0; i < anakList.length; i++) {
-      const a = anakList[i];
+    for (const a of validAnak) {
       let token = '';
       do {
         let rand6 = '';
@@ -868,7 +1053,12 @@ class CbtStorageService {
       } while (existingTokens.has(token));
       existingTokens.add(token);
 
-      const idSiswa = `STU-${Date.now().toString().slice(-6)}-${i + 1}`;
+      let idSiswa = '';
+      do {
+        idSiswa = `STU-${Date.now().toString().slice(-6)}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+      } while (existingIds.has(idSiswa));
+      existingIds.add(idSiswa);
+
       const mapelStr = Array.isArray(a.mapel) ? a.mapel.join(', ') : a.mapel || 'Matematika';
       const parsedSubjects = parseStudentSubjects(mapelStr);
       const initKuotaMap: Record<string, number> = {};
@@ -878,18 +1068,18 @@ class CbtStorageService {
         initTiketMap[subj] = 'TERKUNCI';
       }
 
-      const stu: Student = {
+      const stu: Student = ensureStudentPerMapelMaps({
         idSiswa,
         timestampDaftar: nowIso,
         registeredAt: nowIso,
         waktuDaftar: nowIso,
-        emailWali: wali.email || '',
-        namaWali: (wali.nama || '').toUpperCase(),
-        noWa: wali.noWa || '',
-        namaAnak: (a.nama || '').toUpperCase(),
-        namaSekolah: a.sekolah || '',
-        alamat: wali.alamat || '',
-        kota: (wali.kota || '').toUpperCase(),
+        emailWali: String(cleanWali.email || '').trim(),
+        namaWali: String(cleanWali.nama || '').trim().toUpperCase(),
+        noWa: String(cleanWali.noWa || '').trim(),
+        namaAnak: String(a.nama || '').trim().toUpperCase(),
+        namaSekolah: String(a.sekolah || '').trim(),
+        alamat: String(cleanWali.alamat || '').trim(),
+        kota: String(cleanWali.kota || '').trim().toUpperCase(),
         kategoriKelas: a.kategori || 'KATEGORI B (SD/MI)',
         pilihanMapel: mapelStr,
         tokenAkses: token,
@@ -899,12 +1089,12 @@ class CbtStorageService {
         statusTiketFinal: 'TERKUNCI',
         tiketFinalPerMapel: initTiketMap,
         rowIndex: this.students.length + 2
-      };
+      });
 
       const dupIdx = this.students.findIndex((existing) => areSameParticipant(existing, stu));
       let savedStu: Student;
       if (dupIdx >= 0) {
-        savedStu = mergeDuplicateStudentGroup(this.students[dupIdx], [stu]);
+        savedStu = ensureStudentPerMapelMaps(mergeDuplicateStudentGroup(this.students[dupIdx], [stu]));
         this.students[dupIdx] = savedStu;
       } else {
         this.students.push(stu);
@@ -930,8 +1120,11 @@ class CbtStorageService {
     }
     this.students = normalizeStudentRowIndices(this.students);
     this.results = syncResultsWithStudentsAuthoritative(this.results, this.students);
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('peserta_mendaftar', cards.map(c => c.tokenAkses));
+    this.commitMutation('peserta_mendaftar', {
+      clearWiped: true,
+      pushEvent: 'peserta_mendaftar',
+      subsetTokens: cards.map(c => c.tokenAkses),
+    });
     return {
       status: 'success',
       message: `Pendaftaran ${cards.length} Peserta Berhasil!`,
@@ -940,6 +1133,7 @@ class CbtStorageService {
   }
 
   public getQuestionsForStudent(payload: { token: string; jenisUjian: string; mataPelajaran: string; kategoriKelas?: string; sessionQuestionIds?: string[] }) {
+    this.reloadIfExternalFileChanged();
     const student = this.students.find(s => s.tokenAkses === payload.token);
     const isFinal = payload.jenisUjian?.toLowerCase().includes('final');
     const activeMapel = canonicalizeSubjectKey(
@@ -1015,9 +1209,41 @@ class CbtStorageService {
     waktuPengerjaanDetik: number;
     pelanggaranTab: number;
     questionIds?: string[];
+    clientSubmissionId?: string;
   }) {
     this.reloadIfExternalFileChanged();
-    const { student, answers, waktuPengerjaanDetik, pelanggaranTab, questionIds } = payload;
+    if (!payload || !payload.student || typeof payload.student !== 'object') {
+      return { status: 'error', message: 'Data peserta ujian tidak valid atau kosong.' };
+    }
+    const { student, waktuPengerjaanDetik, pelanggaranTab, questionIds } = payload;
+    const answers = payload.answers && typeof payload.answers === 'object' ? payload.answers : {};
+    const cleanSubmissionId = String(payload.clientSubmissionId || '').trim();
+
+    if (cleanSubmissionId) {
+      const existing = this.results.find((r) => String(r.clientSubmissionId || '').trim() === cleanSubmissionId);
+      if (existing) {
+        const syncedExistingStatus = existing.statusTiketFinal || 'TERKUNCI';
+        return {
+          status: 'success',
+          idempotent: true,
+          receipt: {
+            idHasil: existing.idHasil,
+            timestamp: existing.timestamp,
+            tokenAkses: existing.tokenAkses,
+            namaAnak: existing.namaAnak,
+            namaSekolah: existing.namaSekolah,
+            kota: existing.kota,
+            kategoriKelas: existing.kategoriKelas,
+            jenisUjian: existing.jenisUjian,
+            mataPelajaran: existing.mataPelajaran,
+            waktuDetik: existing.waktuDetik,
+            statusTiketFinal: syncedExistingStatus,
+            closingBonuses: getClosingBonusesForStatus(syncedExistingStatus),
+          }
+        };
+      }
+    }
+
     const TOTAL_SOAL_TAMPIL = 20; // Konstanta wajib: mengacu pada 20 soal tampil, dilarang 50 bank soal
 
     // Filter 20 soal yang benar-benar tampil pada sesi ujian peserta
@@ -1072,7 +1298,12 @@ class CbtStorageService {
     const nilaiAkhir = Math.round((totalBenar / TOTAL_SOAL_TAMPIL) * 100);
 
     const nowIso = new Date().toISOString();
-    const idHasil = `RES-${Date.now().toString().slice(-8)}`;
+    const existingResultIds = new Set(this.results.map(r => String(r.idHasil || '').toUpperCase()));
+    let idHasil = '';
+    do {
+      idHasil = `RES-${Date.now().toString().slice(-6)}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+    } while (existingResultIds.has(idHasil));
+
     const matchedIdx = findStudentIndexByTarget(this.students, student);
     const liveStudent = matchedIdx >= 0 ? this.students[matchedIdx] : undefined;
     const activeMapel = canonicalizeSubjectKey(student.mataPelajaran || 'Matematika');
@@ -1099,6 +1330,8 @@ class CbtStorageService {
       detailJawabanJson: JSON.stringify(answers),
       namaWali: liveStudent?.namaWali || student.namaWali,
       noWa: liveStudent?.noWa || student.noWa,
+      ...(liveStudent?.nisn || student.nisn ? { nisn: liveStudent?.nisn || student.nisn } : {}),
+      ...(cleanSubmissionId ? { clientSubmissionId: cleanSubmissionId } : {}),
       statusTiketFinal: authoritativeFinalStatus
     };
 
@@ -1114,9 +1347,11 @@ class CbtStorageService {
     this.results = this.normalizeResultRowIndicesList(
       syncResultsWithStudentsAuthoritative(this.results, this.students)
     );
-    this.saveToFile();
     const examEvent = student.jenisUjian?.toLowerCase().includes('simulasi') ? 'simulasi_selesai' : 'ujian_selesai';
-    void this.triggerRealtimeSyncPush(examEvent, resultRecord.tokenAkses && resultRecord.tokenAkses !== '-' ? [resultRecord.tokenAkses] : undefined);
+    this.commitMutation(examEvent, {
+      pushEvent: examEvent,
+      subsetTokens: resultRecord.tokenAkses && resultRecord.tokenAkses !== '-' ? [resultRecord.tokenAkses] : undefined,
+    });
 
     return {
       status: 'success',
@@ -1139,12 +1374,15 @@ class CbtStorageService {
 
   public updateSingleResult(editData: EditableResultPatch) {
     this.reloadIfExternalFileChanged();
-    const targetIdx = this.results.findIndex(
-      (r, idx) =>
-        (editData.idHasil && r.idHasil === editData.idHasil) ||
-        (editData.rowIndex !== undefined &&
-          (r.rowIndex === Number(editData.rowIndex) || idx === Number(editData.rowIndex) - 2))
-    );
+    const cleanId = editData.idHasil ? String(editData.idHasil).trim() : '';
+    let targetIdx = cleanId ? this.results.findIndex((r) => r.idHasil === cleanId) : -1;
+    if (targetIdx < 0 && !cleanId && editData.rowIndex !== undefined) {
+      const targetRow = Number(editData.rowIndex);
+      targetIdx = this.results.findIndex((r) => r.rowIndex === targetRow);
+      if (targetIdx < 0) {
+        targetIdx = this.results.findIndex((_r, idx) => idx === targetRow - 2);
+      }
+    }
     if (targetIdx < 0) {
       return { status: 'error', statusCode: 404, message: 'Data hasil ujian tidak ditemukan!' };
     }
@@ -1202,11 +1440,10 @@ class CbtStorageService {
     const syncedResult =
       this.results.find((r) => r.idHasil === patched.updated.idHasil) || patched.updated;
 
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush(
-      'nilai_diubah',
-      syncedResult.tokenAkses ? [syncedResult.tokenAkses] : undefined
-    );
+    this.commitMutation('nilai_diubah', {
+      pushEvent: 'nilai_diubah',
+      subsetTokens: syncedResult.tokenAkses ? [syncedResult.tokenAkses] : undefined,
+    });
     return {
       status: 'success',
       message: 'Data rekapitulasi nilai peserta berhasil diperbarui!',
@@ -1221,6 +1458,7 @@ class CbtStorageService {
     explicitStatus?: unknown,
     mataPelajaran?: string
   ) {
+    this.reloadIfExternalFileChanged();
     const res = applyManualFinalTicketToggle(this.students, this.results, target, explicitStatus, mataPelajaran);
     if (!res.ok || !res.updatedStudent) {
       return { status: 'error', message: res.message };
@@ -1228,10 +1466,11 @@ class CbtStorageService {
 
     this.students = res.students;
     this.results = res.results;
-    this.saveToFile();
-
     const pushEvent = res.newStatus === 'AKTIF_LUNAS' ? 'tiket_final_dibuka' : 'tiket_final_dikunci';
-    void this.triggerRealtimeSyncPush(pushEvent, [res.updatedStudent.tokenAkses]);
+    this.commitMutation(pushEvent, {
+      pushEvent,
+      subsetTokens: [res.updatedStudent.tokenAkses],
+    });
 
     return {
       status: 'success',
@@ -1245,6 +1484,7 @@ class CbtStorageService {
   }
 
   public bulkFinalTicket(targetList: 'ALL' | StudentTargetInput[], statusVal: string) {
+    this.reloadIfExternalFileChanged();
     const res = applyBulkFinalTicketUpdate(this.students, this.results, targetList, statusVal);
     if (!res.ok) {
       return {
@@ -1257,10 +1497,11 @@ class CbtStorageService {
 
     this.students = res.students;
     this.results = res.results;
-    this.saveToFile();
-
     const pushEvent = res.newStatus === 'AKTIF_LUNAS' ? 'tiket_final_massal_dibuka' : 'tiket_final_massal_dikunci';
-    void this.triggerRealtimeSyncPush(pushEvent, res.matchedTokens);
+    this.commitMutation(pushEvent, {
+      pushEvent,
+      subsetTokens: res.matchedTokens,
+    });
 
     return {
       status: 'success',
@@ -1314,15 +1555,21 @@ class CbtStorageService {
     target.noWa = String(payload.noWa || '').trim();
     target.kategoriKelas = String(payload.kategoriKelas || target.kategoriKelas).trim();
     target.pilihanMapel = String(payload.pilihanMapel || target.pilihanMapel).trim();
+    const normalizedStudent = ensureStudentPerMapelMaps(target);
+    this.students[idx] = normalizedStudent;
 
     this.students = normalizeStudentRowIndices(this.students);
-    this.results = syncResultsWithStudentsAuthoritative(this.results, this.students);
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('data_peserta_diubah', [target.tokenAkses]);
+    this.results = this.normalizeResultRowIndicesList(
+      syncResultsWithStudentsAuthoritative(this.results, this.students)
+    );
+    this.commitMutation('data_peserta_diubah', {
+      pushEvent: 'data_peserta_diubah',
+      subsetTokens: [normalizedStudent.tokenAkses],
+    });
     return {
       status: 'success',
-      message: `Data peserta ${target.namaAnak} (${target.tokenAkses}) berhasil diperbarui!`,
-      student: target
+      message: `Data peserta ${normalizedStudent.namaAnak} (${normalizedStudent.tokenAkses}) berhasil diperbarui!`,
+      student: normalizedStudent
     };
   }
 
@@ -1332,6 +1579,7 @@ class CbtStorageService {
     rowIndex?: number;
     award: string;
   }) {
+    this.reloadIfExternalFileChanged();
     const cleanAward = String(payload.award || '').trim().toUpperCase();
     if (!['JUARA 1', 'JUARA 2', 'JUARA 3'].includes(cleanAward)) {
       return { status: 'error', message: 'Predikat juara wajib berupa JUARA 1, JUARA 2, atau JUARA 3.' };
@@ -1366,11 +1614,13 @@ class CbtStorageService {
       return { status: 'error', message: 'Peserta tidak ditemukan untuk penetapan juara.' };
     }
 
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush(
-      'sertifikat_predikat_diperbarui',
-      targetToken && targetToken !== '-' ? [targetToken] : undefined
+    this.results = this.normalizeResultRowIndicesList(
+      syncResultsWithStudentsAuthoritative(this.results, this.students)
     );
+    this.commitMutation('sertifikat_predikat_diperbarui', {
+      pushEvent: 'sertifikat_predikat_diperbarui',
+      subsetTokens: targetToken && targetToken !== '-' ? [targetToken] : undefined,
+    });
 
     return {
       status: 'success',
@@ -1381,11 +1631,11 @@ class CbtStorageService {
   }
 
   public resetQuota(mode: 'MASSAL' | 'INDIVIDU', targetId?: string, mataPelajaran?: string) {
+    this.reloadIfExternalFileChanged();
     const cleanMapel = mataPelajaran && mataPelajaran.trim() ? canonicalizeSubjectKey(mataPelajaran) : undefined;
     if (mode === 'MASSAL') {
       this.students = this.students.map((s) => resetQuotaForStudent(s, cleanMapel));
-      this.saveToFile();
-      void this.triggerRealtimeSyncPush('kuota_direset');
+      this.commitMutation('kuota_direset', { pushEvent: 'kuota_direset' });
       return {
         status: 'success',
         message: cleanMapel
@@ -1398,8 +1648,10 @@ class CbtStorageService {
     if (idx >= 0) {
       const updated = resetQuotaForStudent(this.students[idx], cleanMapel);
       this.students[idx] = updated;
-      this.saveToFile();
-      void this.triggerRealtimeSyncPush('kuota_direset', [updated.tokenAkses]);
+      this.commitMutation('kuota_direset', {
+        pushEvent: 'kuota_direset',
+        subsetTokens: [updated.tokenAkses],
+      });
       return {
         status: 'success',
         message: cleanMapel
@@ -1441,8 +1693,7 @@ class CbtStorageService {
       };
     }
     this.questions = res.questions;
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('bank_soal_diperbarui');
+    this.commitMutation('bank_soal_diperbarui', { pushEvent: 'bank_soal_diperbarui' });
     return { status: 'success', message: `Soal #${newQ.nomorSoal} (${newQ.idSoal}) berhasil disimpan!` };
   }
 
@@ -1490,8 +1741,7 @@ class CbtStorageService {
       }
     });
 
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('bank_soal_diperbarui');
+    this.commitMutation('bank_soal_diperbarui', { pushEvent: 'bank_soal_diperbarui' });
     const dupInfo = skippedDup > 0 ? ` (${skippedDup} duplikat dilewati)` : '';
     return {
       status: 'success',
@@ -1509,8 +1759,7 @@ class CbtStorageService {
       this.questions.forEach((q, i) => {
         q.nomorSoal = i + 1;
       });
-      this.saveToFile();
-      void this.triggerRealtimeSyncPush('bank_soal_diperbarui');
+      this.commitMutation('bank_soal_diperbarui', { pushEvent: 'bank_soal_diperbarui' });
       return { status: 'success', message: `Soal #${removed.nomorSoal} (${removed.idSoal}) berhasil dihapus dari Bank Soal.` };
     }
     return { status: 'error', message: `Soal ${idSoal} tidak ditemukan di Bank Soal.` };
@@ -1527,8 +1776,7 @@ class CbtStorageService {
       q.nomorSoal = i + 1;
     });
     const deletedCount = initialLen - this.questions.length;
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('bank_soal_diperbarui');
+    this.commitMutation('bank_soal_diperbarui', { pushEvent: 'bank_soal_diperbarui' });
     return { status: 'success', message: `Berhasil menghapus ${deletedCount} butir soal dari Bank Soal.` };
   }
 
@@ -1538,16 +1786,17 @@ class CbtStorageService {
       return { status: 'error', message: 'Identitas hasil ujian wajib disertakan.' };
     }
     const cleanId = idHasilOrToken ? String(idHasilOrToken).trim() : '';
-    const idx = this.results.findIndex(r =>
-      (cleanId && r.idHasil === cleanId) ||
-      (cleanId && r.tokenAkses === cleanId) ||
-      (rowIndex !== undefined && rowIndex !== null && r.rowIndex === Number(rowIndex))
-    );
+    let idx = cleanId ? this.results.findIndex(r => r.idHasil === cleanId) : -1;
+    if (idx < 0 && cleanId) {
+      idx = this.results.findIndex(r => r.tokenAkses === cleanId);
+    }
+    if (idx < 0 && !cleanId && rowIndex !== undefined && rowIndex !== null) {
+      idx = this.results.findIndex(r => r.rowIndex === Number(rowIndex));
+    }
     if (idx >= 0) {
       const removed = this.results.splice(idx, 1)[0];
       this.results = syncResultsWithStudentsAuthoritative(this.results, this.students);
-      this.saveToFile();
-      void this.triggerRealtimeSyncPush('hasil_dihapus');
+      this.commitMutation('hasil_dihapus', { pushEvent: 'hasil_dihapus' });
       return { status: 'success', message: `Hasil ujian ${removed.namaAnak} (${removed.idHasil || removed.tokenAkses}) berhasil dihapus.` };
     }
     return { status: 'error', message: 'Data hasil ujian tidak ditemukan.' };
@@ -1563,8 +1812,7 @@ class CbtStorageService {
     this.results = this.results.filter(r => !set.has(r.idHasil) && !set.has(r.tokenAkses) && !set.has(String(r.rowIndex)));
     const deletedCount = initialLen - this.results.length;
     this.results = syncResultsWithStudentsAuthoritative(this.results, this.students);
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('hasil_dihapus_massal');
+    this.commitMutation('hasil_dihapus_massal', { pushEvent: 'hasil_dihapus_massal' });
     return { status: 'success', message: `Berhasil menghapus ${deletedCount} data hasil ujian.` };
   }
 
@@ -1587,8 +1835,7 @@ class CbtStorageService {
     this.students = res.students;
     this.results = res.results;
     buildTombstoneKeysForStudent(res.removedStudent).forEach((k) => this.deletedStudentKeys.add(k));
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('peserta_dihapus');
+    this.commitMutation('peserta_dihapus', { pushEvent: 'peserta_dihapus' });
 
     const snapshot = this.getAdminData();
     return {
@@ -1615,8 +1862,7 @@ class CbtStorageService {
     for (const removed of res.removedStudents) {
       buildTombstoneKeysForStudent(removed).forEach((k) => this.deletedStudentKeys.add(k));
     }
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('peserta_dihapus_massal');
+    this.commitMutation('peserta_dihapus_massal', { pushEvent: 'peserta_dihapus_massal' });
 
     const snapshot = this.getAdminData();
     return {
@@ -1632,22 +1878,31 @@ class CbtStorageService {
   }
 
   public addFictitiousResults(count = 100) {
+    this.reloadIfExternalFileChanged();
     const targetCount = Math.min(500, Math.max(1, Number(count) || 100));
     const batch = generateUniqueFictitiousBatch({
       count: targetCount,
       existingStudents: this.students,
       existingResults: this.results,
       existingResultCount: this.results.length,
+      durasiUjianMenit: Number(this.config.DURASI_UJIAN_MENIT) || 20,
+      batasKuota: Number(this.config.BATAS_KUOTA_UJIAN) || 2,
     });
 
+    const normalizedBatchStudents = batch.students.map((s) => ensureStudentPerMapelMaps(s));
+
     // Insert into database and assign deterministic unique rowIndex
-    this.students.unshift(...batch.students);
+    this.students.unshift(...normalizedBatchStudents);
     this.students = normalizeStudentRowIndices(this.students);
     this.results.unshift(...batch.results);
-    this.results = syncResultsFinalTicketStatus(this.results, this.students);
+    this.results = this.normalizeResultRowIndicesList(
+      syncResultsWithStudentsAuthoritative(this.results, this.students)
+    );
 
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('data_massal_ditambahkan');
+    this.commitMutation('data_massal_ditambahkan', {
+      clearWiped: true,
+      pushEvent: 'data_massal_ditambahkan',
+    });
 
     return {
       status: 'success',
@@ -1656,7 +1911,7 @@ class CbtStorageService {
       failCount: batch.failCount,
       totalResults: this.results.length,
       totalStudents: this.students.length,
-      message: `Berhasil menambahkan ${targetCount} data fiktif unik (${batch.passCount} lolos, ${batch.failCount} gagal lolos / 30%) ke dalam database!`
+      message: `Berhasil menambahkan ${targetCount} data fiktif unik (${batch.passCount} lolos, ${batch.failCount} gagal lolos / 30%) dengan mapel, waktu, B/S, dan nilai sinkron!`
     };
   }
 
@@ -1670,8 +1925,7 @@ class CbtStorageService {
     );
 
     if (cleaned.deletedStudentsCount > 0 || cleaned.deletedResultsCount > 0) {
-      this.saveToFile();
-      void this.triggerRealtimeSyncPush('data_fiktif_dihapus');
+      this.commitMutation('data_fiktif_dihapus', { pushEvent: 'data_fiktif_dihapus' });
     }
 
     return {
@@ -1927,15 +2181,28 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     emailPic?: string;
     siswaList: { namaAnak: string; kategoriKelas: string; mapel: string | string[]; alamat?: string; kota?: string }[];
   }) {
-    const { namaSekolah, namaPic, noWaPic, emailPic, siswaList } = payload;
+    this.reloadIfExternalFileChanged();
+    const { namaSekolah, namaPic, noWaPic, emailPic, siswaList } = payload || ({} as any);
+    const validSiswa = Array.isArray(siswaList)
+      ? siswaList.filter((s) => s && typeof s === 'object' && String(s.namaAnak || '').trim().length > 0)
+      : [];
+    if (validSiswa.length === 0) {
+      return {
+        status: 'error',
+        totalSiswa: 0,
+        cards: [],
+        message: 'Minimal 1 nama siswa perwakilan sekolah harus diisi.'
+      };
+    }
+
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    const nowStr = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const nowStr = new Date().toISOString();
     const batas = Number(this.config.BATAS_KUOTA_UJIAN) || 2;
     const cards: any[] = [];
-    const existingTokens = new Set(this.students.map(s => s.tokenAkses.toUpperCase()));
+    const existingTokens = new Set(this.students.map(s => String(s.tokenAkses || '').toUpperCase()));
+    const existingIds = new Set(this.students.map(s => String(s.idSiswa || '').toUpperCase()));
 
-    for (let i = 0; i < (siswaList || []).length; i++) {
-      const a = siswaList[i];
+    for (const a of validSiswa) {
       let token = '';
       do {
         let rand6 = '';
@@ -1944,7 +2211,12 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       } while (existingTokens.has(token));
       existingTokens.add(token);
 
-      const idSiswa = `SCH-${Date.now().toString().slice(-5)}-${i + 1}`;
+      let idSiswa = '';
+      do {
+        idSiswa = `SCH-${Date.now().toString().slice(-6)}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
+      } while (existingIds.has(idSiswa));
+      existingIds.add(idSiswa);
+
       const mapelStr = Array.isArray(a.mapel) ? a.mapel.join(', ') : a.mapel || 'Matematika';
       const parsedSubjects = parseStudentSubjects(mapelStr);
       const initKuotaMap: Record<string, number> = {};
@@ -1954,14 +2226,16 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
         initTiketMap[subj] = 'TERKUNCI';
       }
 
-      const stu: Student = {
+      const stu: Student = ensureStudentPerMapelMaps({
         idSiswa,
         timestampDaftar: nowStr,
+        registeredAt: nowStr,
+        waktuDaftar: nowStr,
         emailWali: emailPic || `${(namaPic || 'guru').toLowerCase().replace(/\s+/g, '')}@sekolah.id`,
         namaWali: `[PIC: ${(namaPic || 'GURU').toUpperCase()}]`,
-        noWa: noWaPic || '',
-        namaAnak: (a.namaAnak || '').toUpperCase(),
-        namaSekolah: namaSekolah || 'Sekolah Mitra',
+        noWa: String(noWaPic || '').trim(),
+        namaAnak: String(a.namaAnak || '').trim().toUpperCase(),
+        namaSekolah: String(namaSekolah || 'Sekolah Mitra').trim(),
         alamat: a.alamat || `Kampus ${namaSekolah}`,
         kota: (a.kota || 'INDONESIA').toUpperCase(),
         kategoriKelas: a.kategoriKelas || 'KATEGORI B (SD/MI)',
@@ -1972,10 +2246,18 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
         kuotaPerMapel: initKuotaMap,
         statusTiketFinal: 'TERKUNCI',
         tiketFinalPerMapel: initTiketMap
-      };
+      });
 
-      this.students.unshift(stu);
-      cards.push(stu);
+      const dupIdx = this.students.findIndex((existing) => areSameParticipant(existing, stu));
+      let savedStu: Student;
+      if (dupIdx >= 0) {
+        savedStu = ensureStudentPerMapelMaps(mergeDuplicateStudentGroup(this.students[dupIdx], [stu]));
+        this.students[dupIdx] = savedStu;
+      } else {
+        this.students.unshift(stu);
+        savedStu = stu;
+      }
+      cards.push(savedStu);
     }
 
     for (const c of cards) {
@@ -1985,8 +2267,11 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     }
     this.students = normalizeStudentRowIndices(this.students);
     this.results = syncResultsWithStudentsAuthoritative(this.results, this.students);
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('peserta_sekolah_mendaftar', cards.map(c => c.tokenAkses));
+    this.commitMutation('peserta_sekolah_mendaftar', {
+      clearWiped: true,
+      pushEvent: 'peserta_sekolah_mendaftar',
+      subsetTokens: cards.map(c => c.tokenAkses),
+    });
     return {
       status: 'success',
       namaSekolah,
@@ -2015,6 +2300,7 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       externalSyncSettings: this.externalSyncSettings,
       officialBankVersion: this.officialBankVersion,
       studentRosterVersion: this.studentRosterVersion,
+      wipedAt: this.wipedAt,
     });
 
     return {
@@ -2024,7 +2310,41 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     };
   }
 
+  public purgeParticipantsAndCaches() {
+    this.reloadIfExternalFileChanged();
+    const removedStudents = this.students.length;
+    const removedResults = this.results.length;
+    const preservedQuestions = this.questions.length;
+
+    this.students = [];
+    this.results = [];
+    this.deletedStudentKeys.clear();
+    this.wipedAt = new Date().toISOString();
+    this.studentRosterVersion = OFFICIAL_STUDENT_ROSTER_VERSION;
+    this.db_initialized = true;
+
+    this.commitMutation('purge_participants_and_caches', {
+      bumpCacheEpoch: true,
+      pushEvent: 'peserta_dan_cache_dibersihkan',
+    });
+    removeStalePreRestoreFiles([this.dataFilePath, this.backupFilePath, ...this.mirrorFilePaths]);
+
+    return {
+      status: 'success',
+      removedStudents,
+      removedResults,
+      totalStudents: this.students.length,
+      totalResults: this.results.length,
+      totalQuestions: preservedQuestions,
+      wipedAt: this.wipedAt,
+      cacheEpoch: this.cacheEpoch,
+      revision: this.revision,
+      message: `Cache dibersihkan dan ${removedStudents} peserta serta ${removedResults} hasil ujian berhasil dihapus. ${preservedQuestions} butir bank soal tetap aman tersimpan.`,
+    };
+  }
+
   public restoreFullBackup(data: unknown) {
+    this.reloadIfExternalFileChanged();
     const validated = parseAndValidateBackupPayload(data);
     if (!validated.ok) {
       return {
@@ -2034,87 +2354,117 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       };
     }
 
-    // Create a pre-restore safety snapshot on disk before mutating live state
-    try {
-      const preRestorePath = this.dataFilePath.endsWith('.json')
-        ? this.dataFilePath.replace(/\.json$/i, '.pre-restore.json')
-        : `${this.dataFilePath}.pre-restore.json`;
-      const preSnapshot = buildFullBackupPayload({
-        config: this.config,
-        questions: this.questions,
-        students: this.students,
-        results: this.results,
-        deletedStudentKeys: Array.from(this.deletedStudentKeys),
-        externalInfoItems: this.externalInfoItems,
-        externalSyncSettings: this.externalSyncSettings,
-        officialBankVersion: this.officialBankVersion,
-        studentRosterVersion: this.studentRosterVersion,
-      });
-      fs.writeFileSync(preRestorePath, JSON.stringify(preSnapshot, null, 2), 'utf8');
-    } catch {
-      // Non-fatal if pre-restore snapshot cannot be written
-    }
+    // In-memory rollback snapshot (never writes .pre-restore*.json artifacts to disk)
+    const rollbackSnapshot = structuredClone({
+      config: this.config,
+      questions: this.questions,
+      students: this.students,
+      results: this.results,
+      deletedStudentKeys: Array.from(this.deletedStudentKeys),
+      externalInfoItems: this.externalInfoItems,
+      externalSyncSettings: this.externalSyncSettings,
+      officialBankVersion: this.officialBankVersion,
+      studentRosterVersion: this.studentRosterVersion,
+      wipedAt: this.wipedAt,
+      revision: this.revision,
+      cacheEpoch: this.cacheEpoch,
+      updatedAt: this.updatedAt,
+      lastMutationReason: this.lastMutationReason,
+      db_initialized: this.db_initialized,
+    });
 
     const { normalized } = validated;
 
-    if (normalized.config) {
-      const existingGeminiKey = this.config.GEMINI_API_KEY;
-      const mergedConfig = mergePersistedConfigNonDestructive(DEFAULT_CONFIG, normalized.config);
-      if (!mergedConfig.GEMINI_API_KEY && existingGeminiKey) {
-        mergedConfig.GEMINI_API_KEY = existingGeminiKey;
+    try {
+      if (normalized.config) {
+        const existingGeminiKey = this.config.GEMINI_API_KEY;
+        const mergedConfig = mergePersistedConfigNonDestructive(DEFAULT_CONFIG, normalized.config);
+        if (!mergedConfig.GEMINI_API_KEY && existingGeminiKey) {
+          mergedConfig.GEMINI_API_KEY = existingGeminiKey;
+        }
+        this.config = mergedConfig;
       }
-      this.config = mergedConfig;
-    }
 
-    if (normalized.questions !== undefined) {
-      if (normalized.questions.length > 0) {
-        const deduped = deduplicateQuestions(normalized.questions as Question[]);
-        this.questions = deduped.questions;
-      } else if (this.questions.length === 0) {
-        this.questions = [];
+      if (normalized.questions !== undefined) {
+        if (normalized.questions.length > 0) {
+          const deduped = deduplicateQuestions(normalized.questions as Question[]);
+          this.questions = deduped.questions;
+        } else if (this.questions.length === 0) {
+          this.questions = [];
+        }
       }
-    }
 
-    if (normalized.students !== undefined) {
-      this.students = normalizeStudentRowIndices(normalized.students as Student[]);
-    }
+      if (normalized.students !== undefined) {
+        this.students = normalizeStudentRowIndices(normalized.students as Student[]);
+      }
 
-    if (normalized.results !== undefined) {
-      this.results = normalized.results as ExamResult[];
-    }
+      if (normalized.results !== undefined) {
+        this.results = normalized.results as ExamResult[];
+      }
 
-    if (normalized.students !== undefined || normalized.results !== undefined) {
-      const dedupedRestore = deduplicateStudentsAndRemapResults(this.students, this.results);
-      this.students = dedupedRestore.students;
-      this.results = this.normalizeResultRowIndicesList(dedupedRestore.results);
-    }
+      if (normalized.students !== undefined || normalized.results !== undefined) {
+        const dedupedRestore = deduplicateStudentsAndRemapResults(this.students, this.results);
+        this.students = dedupedRestore.students;
+        this.results = this.normalizeResultRowIndicesList(dedupedRestore.results);
+      }
 
-    if (normalized.deletedStudentKeys !== undefined) {
-      this.deletedStudentKeys = new Set(normalized.deletedStudentKeys);
-    } else if (normalized.students !== undefined) {
-      this.deletedStudentKeys.clear();
-    }
+      if (normalized.deletedStudentKeys !== undefined) {
+        this.deletedStudentKeys = new Set(normalized.deletedStudentKeys);
+      } else if (normalized.students !== undefined) {
+        this.deletedStudentKeys.clear();
+      }
 
-    if (normalized.externalInfoItems !== undefined) {
-      this.externalInfoItems = normalized.externalInfoItems as ExternalInfoItem[];
-    }
+      if (normalized.externalInfoItems !== undefined) {
+        this.externalInfoItems = normalized.externalInfoItems as ExternalInfoItem[];
+      }
 
-    if (normalized.externalSyncSettings) {
-      this.externalSyncSettings = mergePersistedExternalSyncSettingsNonDestructive(
-        this.externalSyncSettings,
-        normalized.externalSyncSettings
-      );
-    }
+      if (normalized.externalSyncSettings) {
+        this.externalSyncSettings = mergePersistedExternalSyncSettingsNonDestructive(
+          this.externalSyncSettings,
+          normalized.externalSyncSettings
+        );
+      }
 
-    if (normalized.officialBankVersion) {
-      this.officialBankVersion = normalized.officialBankVersion;
-    }
+      if (normalized.officialBankVersion) {
+        this.officialBankVersion = normalized.officialBankVersion;
+      }
 
-    // Keep official roster version pinned so subsequent server restarts/publishes never overwrite restored data
-    this.studentRosterVersion = OFFICIAL_STUDENT_ROSTER_VERSION;
-    this.db_initialized = true;
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('database_dipulihkan');
+      if (normalized.wipedAt !== undefined) {
+        this.wipedAt = normalized.wipedAt || null;
+      } else if (this.students.length > 0 || this.results.length > 0) {
+        this.wipedAt = null;
+      }
+
+      // Keep official roster version pinned so subsequent server restarts/publishes never overwrite restored data
+      this.studentRosterVersion = OFFICIAL_STUDENT_ROSTER_VERSION;
+      this.db_initialized = true;
+      this.commitMutation('database_dipulihkan', {
+        bumpCacheEpoch: true,
+        pushEvent: 'database_dipulihkan',
+      });
+      removeStalePreRestoreFiles([this.dataFilePath, this.backupFilePath, ...this.mirrorFilePaths]);
+    } catch (err: any) {
+      this.config = rollbackSnapshot.config;
+      this.questions = rollbackSnapshot.questions;
+      this.students = rollbackSnapshot.students;
+      this.results = rollbackSnapshot.results;
+      this.deletedStudentKeys = new Set(rollbackSnapshot.deletedStudentKeys);
+      this.externalInfoItems = rollbackSnapshot.externalInfoItems;
+      this.externalSyncSettings = rollbackSnapshot.externalSyncSettings;
+      this.officialBankVersion = rollbackSnapshot.officialBankVersion;
+      this.studentRosterVersion = rollbackSnapshot.studentRosterVersion;
+      this.wipedAt = rollbackSnapshot.wipedAt;
+      this.revision = rollbackSnapshot.revision;
+      this.cacheEpoch = rollbackSnapshot.cacheEpoch;
+      this.updatedAt = rollbackSnapshot.updatedAt;
+      this.lastMutationReason = rollbackSnapshot.lastMutationReason;
+      this.db_initialized = rollbackSnapshot.db_initialized;
+      return {
+        status: 'error',
+        code: 'RESTORE_APPLY_FAILED',
+        message: `Restore gagal diterapkan dan data sebelumnya tetap aman: ${err?.message || 'Kesalahan internal.'}`,
+      };
+    }
 
     return {
       status: 'success',
@@ -2123,7 +2473,10 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
         totalStudents: this.students.length,
         totalResults: this.results.length,
         backupTimestamp: validated.summary.timestamp,
+        wipedAt: this.wipedAt,
       },
+      syncRevision: this.revision,
+      cacheEpoch: this.cacheEpoch,
       message: `Restore berhasil! Memulihkan ${this.students.length} peserta, ${this.results.length} hasil ujian, dan ${this.questions.length} butir soal.`,
     };
   }
@@ -2170,7 +2523,7 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       const q = this.questions.find(x => x.idSoal === idSoal);
       if (q) {
         q.gambarStimulusUrl = generatedImageUrl;
-        this.saveToFile();
+        this.commitMutation('gambar_soal_diperbarui', { skipPush: true });
       }
     }
 
@@ -2187,9 +2540,14 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     this.questions = [...INITIAL_QUESTIONS];
     this.students = [...INITIAL_STUDENTS];
     this.results = [...INITIAL_RESULTS];
+    this.deletedStudentKeys.clear();
     this.officialBankVersion = OFFICIAL_BANK_VERSION;
-    this.saveToFile();
-    void this.triggerRealtimeSyncPush('database_direset');
+    this.studentRosterVersion = OFFICIAL_STUDENT_ROSTER_VERSION;
+    this.commitMutation('database_direset', {
+      bumpCacheEpoch: true,
+      clearWiped: true,
+      pushEvent: 'database_direset',
+    });
     return {
       status: 'success',
       message: 'Database berhasil di-reset ke kondisi awal master!'
@@ -2204,6 +2562,7 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
   }
 
   public getExternalExportPayload(): ExternalExportPayload {
+    this.reloadIfExternalFileChanged();
     return buildExternalExportPayload(
       this.students,
       this.results,
@@ -2294,6 +2653,7 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     mapel?: string;
     status?: string;
   }) {
+    this.reloadIfExternalFileChanged();
     const syncedResults = syncResultsFinalTicketStatus(this.results, this.students);
     let filteredStudents = [...this.students];
     if (filters?.status) {
@@ -2424,6 +2784,7 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     kategori?: string;
     status?: string;
   }) {
+    this.reloadIfExternalFileChanged();
     let list = syncResultsFinalTicketStatus(this.results, this.students);
     if (filters?.token) {
       const t = filters.token.trim().toUpperCase();
@@ -2748,7 +3109,7 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     }
 
     this.externalSyncSettings = nextSettings;
-    this.saveToFile();
+    this.commitMutation('konfigurasi_sync_diperbarui', { skipPush: true });
 
     return {
       status: 'success',
@@ -2783,7 +3144,7 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       ...this.externalSyncSettings,
       puspresnas: check.settings,
     };
-    this.saveToFile();
+    this.commitMutation('konfigurasi_puspresnas_diperbarui', { skipPush: true });
     if (check.settings.autoSync !== false) {
       void this.syncPuspresnasNow('puspresnas_config_updated');
     }
@@ -2880,6 +3241,7 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     direction: 'INBOUND' | 'PULL' = 'INBOUND',
     options?: { silentIfNoChange?: boolean; includeDeleted?: boolean }
   ) {
+    this.reloadIfExternalFileChanged();
     const payloadObj =
       rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
         ? (rawPayload as Record<string, unknown>)
@@ -2989,7 +3351,10 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       configUpdated;
 
     if (hasAnyMutation) {
-      this.saveToFile();
+      this.commitMutation(`sync_${direction.toLowerCase()}`, {
+        bumpCacheEpoch: configUpdated,
+        skipPush: true,
+      });
       if (created > 0 || updated > 0 || resultsCreated > 0 || resultsUpdated > 0 || configUpdated) {
         void this.syncPuspresnasNow('inbound_sync_auto');
       }
@@ -3283,13 +3648,13 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
 
   private async pullPreviousPublishIfConfigured() {
     const prevUrl = String(process.env['PREVIOUS_PUBLISH_EXPORT_URL'] || '').trim();
-    if (!prevUrl || this.initializedFromExistingStore) return;
+    if (!prevUrl || this.initializedFromExistingStore || this.wipedAt !== null) return;
     try {
       const pullResult = await externalSyncClient.pullFromExport({
         ...this.externalSyncSettings,
         exportUrl: prevUrl,
       });
-      if (pullResult.ok) {
+      if (pullResult.ok && this.wipedAt === null) {
         this.applyExternalSyncPayload(
           {
             participants: pullResult.participants,
@@ -3312,6 +3677,10 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     if (this.autoSyncIntervalId) return;
 
     const runTwoWayCycle = async (phase: 'startup' | 'periodic') => {
+      if (this.wipedAt !== null) {
+        // Respect explicit admin purge: never resurrect participants/results via background external pulls
+        return;
+      }
       if (this.externalSyncSettings.enabled !== false) {
         // 1) Automatically PULL manual, automated, and formatted saved contacts from OSN Bot & Command Center
         await this.pullDataFromExternalApp({ background: true });
@@ -3485,8 +3854,13 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     const changed = (stu.nisn || '') !== cleaned;
     stu.nisn = cleaned;
     if (changed) {
-      this.saveToFile();
-      void this.triggerRealtimeSyncPush('nisn_diperbarui', [stu.tokenAkses]);
+      this.results = this.normalizeResultRowIndicesList(
+        syncResultsWithStudentsAuthoritative(this.results, this.students)
+      );
+      this.commitMutation('nisn_diperbarui', {
+        pushEvent: 'nisn_diperbarui',
+        subsetTokens: [stu.tokenAkses],
+      });
     }
 
     return {
@@ -3571,8 +3945,10 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       .toUpperCase();
     if (cleanNisn && /^[A-Z0-9]{4,20}$/.test(cleanNisn) && cleanNisn !== (stu.nisn || '')) {
       stu.nisn = cleanNisn;
-      this.saveToFile();
-      void this.triggerRealtimeSyncPush('nisn_diperbarui', [stu.tokenAkses]);
+      this.commitMutation('nisn_diperbarui', {
+        pushEvent: 'nisn_diperbarui',
+        subsetTokens: [stu.tokenAkses],
+      });
     }
 
     const slugName = String(stu.namaAnak || 'Peserta')

@@ -84,7 +84,7 @@ test('parseCookies and extractAdminTokenFromRequest prioritize Bearer, x-admin-t
   assert.deepEqual(fromBearer, { token: 'bearer-tok', source: 'bearer' });
 });
 
-test('buildAdminSessionCookie and clearAdminSessionCookie include HttpOnly, SameSite=None, Partitioned, and conditional Secure', () => {
+test('buildAdminSessionCookie and clearAdminSessionCookie use SameSite=None; Partitioned; Secure on HTTPS and SameSite=Lax on HTTP', () => {
   const secureCookie = buildAdminSessionCookie('tok.val', { secure: true, maxAgeSeconds: 3600 });
   assert.match(secureCookie, /HttpOnly/);
   assert.match(secureCookie, /SameSite=None/);
@@ -92,11 +92,22 @@ test('buildAdminSessionCookie and clearAdminSessionCookie include HttpOnly, Same
   assert.match(secureCookie, /Secure/);
 
   const localCookie = buildAdminSessionCookie('tok.val', { secure: false, maxAgeSeconds: 3600 });
+  assert.match(localCookie, /HttpOnly/);
+  assert.match(localCookie, /SameSite=Lax/);
+  assert.doesNotMatch(localCookie, /Partitioned/);
   assert.doesNotMatch(localCookie, /Secure/);
 
   const cleared = clearAdminSessionCookie({ secure: true });
   assert.match(cleared, /Max-Age=0/);
+  assert.match(cleared, /SameSite=None/);
+  assert.match(cleared, /Partitioned/);
   assert.match(cleared, /Secure/);
+
+  const clearedLocal = clearAdminSessionCookie({ secure: false });
+  assert.match(clearedLocal, /Max-Age=0/);
+  assert.match(clearedLocal, /SameSite=Lax/);
+  assert.doesNotMatch(clearedLocal, /Partitioned/);
+  assert.doesNotMatch(clearedLocal, /Secure/);
 });
 
 test('hasValidAdminCsrf enforces origin/header checks for mutating requests', () => {

@@ -67,6 +67,18 @@
               "dompurify",
               "dijkstrajs",
               "pngjs"
+            ],
+            "externalDependencies": [
+              "@google/genai",
+              "google-auth-library",
+              "gaxios",
+              "node-fetch",
+              "fetch-blob",
+              "node-domexception",
+              "formdata-polyfill",
+              "express",
+              "pdf-lib",
+              "@pdf-lib/fontkit"
             ]
           },
           "configurations": {
@@ -96,16 +108,7 @@
             "development": {
               "optimization": false,
               "extractLicenses": false,
-              "sourceMap": true,
-              "externalDependencies": [
-                "@google/genai",
-                "google-auth-library",
-                "gaxios",
-                "node-fetch",
-                "fetch-blob",
-                "node-domexception",
-                "formdata-polyfill"
-              ]
+              "sourceMap": true
             }
           },
           "defaultConfiguration": "production"

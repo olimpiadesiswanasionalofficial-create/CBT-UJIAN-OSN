@@ -202,7 +202,7 @@ export function loadPersistedSnapshotSafe(
   const tryRead = (filePath: string): Record<string, unknown> | null => {
     try {
       if (!fs.existsSync(filePath)) return null;
-      const raw = fs.readFileSync(filePath, 'utf8');
+      const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
       if (!raw || raw.trim().length < 2) return null;
       const parsed = JSON.parse(raw);
       return isValidStoreSnapshot(parsed) ? parsed : null;
@@ -222,13 +222,16 @@ export function loadPersistedSnapshotSafe(
   return { ok: false };
 }
 
+let atomicTmpSeq = 0;
+
 export function atomicWriteJsonFile(targetPath: string, serialized: string): boolean {
   try {
     const dir = path.dirname(targetPath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
     }
-    const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+    atomicTmpSeq = (atomicTmpSeq + 1) % 1_000_000;
+    const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${atomicTmpSeq}`;
     fs.writeFileSync(tmpPath, serialized, 'utf8');
     fs.renameSync(tmpPath, targetPath);
     return true;
@@ -256,3 +259,32 @@ export function writeStoreAtomicWithBackup(
   }
   return okPrimary;
 }
+
+export function removeStalePreRestoreFiles(filePaths: string[]): number {
+  const dirs = new Set<string>();
+  for (const p of filePaths) {
+    if (!p || typeof p !== 'string') continue;
+    dirs.add(path.dirname(path.resolve(p)));
+  }
+
+  let removed = 0;
+  for (const dir of dirs) {
+    try {
+      if (!fs.existsSync(dir)) continue;
+      for (const entry of fs.readdirSync(dir)) {
+        if (/\.pre-restore(?:\.[^/\\]+)?\.json$/i.test(entry)) {
+          try {
+            fs.unlinkSync(path.join(dir, entry));
+            removed++;
+          } catch {
+            // ignore individual unlink failures
+          }
+        }
+      }
+    } catch {
+      // ignore unreadable directories
+    }
+  }
+  return removed;
+}
+

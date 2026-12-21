@@ -49,6 +49,7 @@ export {
   buildCanonicalCbtEndpoints,
   buildExaminedSummary,
   buildSyncedSourceBreakdown,
+  ensureStudentPerMapelMaps,
   syncStudentExamUsageFromResults,
   extractAllBotParticipantsFromPayload,
 };
