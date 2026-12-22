@@ -26,7 +26,7 @@ import {
 import {
   isVercelServerlessEnv,
   normalizeVercelApiUrl,
-} from './server/vercel-request-utils.js';
+} from './server/persistence-utils.js';
 
 const browserDistFolder = join(import.meta.dirname, '../browser');
 
