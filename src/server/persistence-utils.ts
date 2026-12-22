@@ -1,10 +1,13 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { isVercelServerlessEnv } from './vercel-request-utils';
 
 export interface ResolvedStorePaths {
   primaryPath: string;
   backupPath: string;
   mirrorPaths: string[];
+  seedFilePaths?: string[];
 }
 
 export function normalizeMirrorPath(p: string): string {
@@ -32,12 +35,13 @@ export function isNonEmptyFile(filePath: string): boolean {
 }
 
 /**
- * Resolves the safest persistent store location across dev and published production deployments.
+ * Resolves the safest persistent store location across dev, Cloud Run, and Vercel serverless deployments.
  * Priority:
  * 1) Explicit `CBT_STORE_PATH` env var
  * 2) Writable `/data/.cbt-store.json` (persistent volume mount if present)
- * 3) Existing non-empty `.cbt-store.json` in cwd or module-relative workspace root
- * 4) Default `path.join(cwd, '.cbt-store.json')`
+ * 3) On Vercel serverless (read-only `/var/task`), writable tmpdir store seeded from bundled `.cbt-store.json`
+ * 4) Existing non-empty `.cbt-store.json` in cwd or module-relative workspace root
+ * 5) Default `path.join(cwd, '.cbt-store.json')`
  */
 export function resolveStoreFilePaths(options?: {
   env?: Record<string, string | undefined>;
@@ -55,22 +59,28 @@ export function resolveStoreFilePaths(options?: {
   const moduleRootStore = path.resolve(moduleDir, '../../.cbt-store.json');
   const moduleDistRootStore = path.resolve(moduleDir, '../../../.cbt-store.json');
 
+  const bundledSeedCandidates = Array.from(
+    new Set([cwdStore, moduleRootStore, moduleDistRootStore].map(normalizeMirrorPath))
+  );
+
   const candidates = Array.from(
     new Set(
       [
         envPath ? path.resolve(envPath) : '',
         canWriteDirectory(persistentVolumeDir) ? persistentVolumeStore : '',
-        cwdStore,
-        moduleRootStore,
-        moduleDistRootStore,
+        ...bundledSeedCandidates,
       ]
         .filter(Boolean)
         .map(normalizeMirrorPath)
     )
   );
 
+  const isVercel = isVercelServerlessEnv(env);
+  const writableDataDir = canWriteDirectory(persistentVolumeDir);
+
   // If explicit CBT_STORE_PATH is configured, honor it as primary.
   let primaryPath = envPath ? path.resolve(envPath) : '';
+  let seedFilePaths: string[] = [];
 
   if (!primaryPath) {
     // Prefer persistent /data volume if it already has data OR is writable when cwd has none.
@@ -79,15 +89,21 @@ export function resolveStoreFilePaths(options?: {
     );
     if (existingDataVolume) {
       primaryPath = existingDataVolume;
+    } else if (writableDataDir) {
+      const firstExisting = candidates.find((c) => isNonEmptyFile(c));
+      if (firstExisting && !isVercel) {
+        primaryPath = firstExisting;
+      } else {
+        primaryPath = normalizeMirrorPath(persistentVolumeStore);
+        seedFilePaths = bundledSeedCandidates.filter((c) => c !== primaryPath && isNonEmptyFile(c));
+      }
+    } else if (isVercel) {
+      const tmpDir = String(env['TMPDIR'] || os.tmpdir()).trim() || '/tmp';
+      primaryPath = normalizeMirrorPath(path.join(tmpDir, '.cbt-store.json'));
+      seedFilePaths = bundledSeedCandidates.filter((c) => c !== primaryPath && isNonEmptyFile(c));
     } else {
       const firstExisting = candidates.find((c) => isNonEmptyFile(c));
-      if (firstExisting) {
-        primaryPath = firstExisting;
-      } else if (canWriteDirectory(persistentVolumeDir)) {
-        primaryPath = normalizeMirrorPath(persistentVolumeStore);
-      } else {
-        primaryPath = normalizeMirrorPath(cwdStore);
-      }
+      primaryPath = firstExisting || normalizeMirrorPath(cwdStore);
     }
   }
 
@@ -96,12 +112,12 @@ export function resolveStoreFilePaths(options?: {
     : `${primaryPath}.backup.json`;
 
   const mirrorSet = new Set<string>();
-  if (canWriteDirectory(persistentVolumeDir)) {
+  if (writableDataDir) {
     const pvNorm = normalizeMirrorPath(persistentVolumeStore);
     if (pvNorm !== primaryPath) mirrorSet.add(pvNorm);
   }
   const cwdNorm = normalizeMirrorPath(cwdStore);
-  if (cwdNorm !== primaryPath && canWriteDirectory(path.dirname(cwdNorm))) {
+  if (!isVercel && cwdNorm !== primaryPath && canWriteDirectory(path.dirname(cwdNorm))) {
     mirrorSet.add(cwdNorm);
   }
 
@@ -109,6 +125,7 @@ export function resolveStoreFilePaths(options?: {
     primaryPath,
     backupPath,
     mirrorPaths: Array.from(mirrorSet),
+    seedFilePaths,
   };
 }
 

@@ -177,3 +177,25 @@ test('loadPersistedSnapshotSafe strips UTF-8 BOM and removeStalePreRestoreFiles 
   }
 });
 
+test('resolveStoreFilePaths uses writable tmpdir and keeps bundled store as read-only seed on Vercel', () => {
+  const cwdDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cbt-vercel-cwd-'));
+  const tmpTargetDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cbt-vercel-tmp-'));
+  try {
+    const bundledStore = path.join(cwdDir, '.cbt-store.json');
+    fs.writeFileSync(bundledStore, JSON.stringify({ students: [], questions: [], results: [] }), 'utf8');
+
+    const resolved = resolveStoreFilePaths({
+      env: { VERCEL: '1', TMPDIR: tmpTargetDir },
+      cwd: cwdDir,
+      moduleDir: cwdDir,
+    });
+
+    assert.equal(resolved.primaryPath, path.resolve(tmpTargetDir, '.cbt-store.json'));
+    assert.equal(resolved.backupPath, path.resolve(tmpTargetDir, '.cbt-store.backup.json'));
+    assert.deepEqual(resolved.mirrorPaths, []);
+    assert.ok(resolved.seedFilePaths?.includes(path.resolve(bundledStore)));
+  } finally {
+    fs.rmSync(cwdDir, { recursive: true, force: true });
+    fs.rmSync(tmpTargetDir, { recursive: true, force: true });
+  }
+});

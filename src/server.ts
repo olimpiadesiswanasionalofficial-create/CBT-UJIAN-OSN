@@ -23,6 +23,10 @@ import {
   getPdfPageCount,
   resolveTemplatePdfPath,
 } from './server/puspresnas-doc-utils.js';
+import {
+  isVercelServerlessEnv,
+  normalizeVercelApiUrl,
+} from './server/vercel-request-utils.js';
 
 const browserDistFolder = join(import.meta.dirname, '../browser');
 
@@ -60,7 +64,11 @@ app.use(express.text({ type: 'text/plain', limit: '50mb' }));
 // Disable HTTP caching across all dynamic CBT API endpoints so dashboard & student states stay strictly fresh
 let devAutoSyncBootstrapped = false;
 app.use('/api', (_req, res, next) => {
-  if (!devAutoSyncBootstrapped && !process.env['NODE_TEST_CONTEXT']) {
+  if (
+    !devAutoSyncBootstrapped &&
+    !process.env['NODE_TEST_CONTEXT'] &&
+    !isVercelServerlessEnv()
+  ) {
     devAutoSyncBootstrapped = true;
     cbtStorage.startPeriodicAutoSync(45_000);
   }
@@ -1398,7 +1406,7 @@ app.use((req, res, next) => {
 
 // Server listener (production standalone server starts periodic 2-way auto-sync immediately on boot;
 // never trigger background timers/network calls at module load time during ng build SSR route extraction)
-if (isMainModule(import.meta.url) || process.env['pm_id']) {
+if ((isMainModule(import.meta.url) || process.env['pm_id']) && !isVercelServerlessEnv()) {
   const port = Number(process.env['PORT']) || 3000;
   app.listen(port, '0.0.0.0', (error) => {
     if (error) {
@@ -1410,4 +1418,5 @@ if (isMainModule(import.meta.url) || process.env['pm_id']) {
   });
 }
 
+export { app, normalizeVercelApiUrl };
 export const reqHandler = createNodeRequestHandler(app);

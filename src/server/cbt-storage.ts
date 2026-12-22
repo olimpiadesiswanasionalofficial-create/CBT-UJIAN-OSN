@@ -388,6 +388,7 @@ class CbtStorageService {
   private dataFilePath: string;
   private backupFilePath: string;
   private mirrorFilePaths: string[];
+  private seedFilePaths: string[];
   private autoSyncIntervalId: ReturnType<typeof setInterval> | null = null;
   private isAutoPullInFlight = false;
   private initializedFromExistingStore = false;
@@ -401,6 +402,7 @@ class CbtStorageService {
     this.dataFilePath = resolved.primaryPath;
     this.backupFilePath = resolved.backupPath;
     this.mirrorFilePaths = resolved.mirrorPaths;
+    this.seedFilePaths = resolved.seedFilePaths || [];
     removeStalePreRestoreFiles([this.dataFilePath, this.backupFilePath, ...this.mirrorFilePaths]);
     this.loadFromFile();
   }
@@ -525,7 +527,7 @@ class CbtStorageService {
       const snapshot = loadPersistedSnapshotSafe(
         this.dataFilePath,
         this.backupFilePath,
-        this.mirrorFilePaths
+        [...this.mirrorFilePaths, ...this.seedFilePaths]
       );
       if (snapshot.ok) {
         const parsed = snapshot.data;
