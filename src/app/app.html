@@ -1314,6 +1314,18 @@
                 <button type="button" (click)="exportExcelReport()" class="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow cursor-pointer">
                   <i class="fa-solid fa-file-excel mr-1"></i> Export Excel
                 </button>
+                <button
+                  type="button"
+                  (click)="runAutoPassBelowStandardResults()"
+                  [disabled]="isAutoPassingResults()"
+                  title="Otomatis loloskan semua nilai di bawah 70 menjadi acak 90-95 (khusus Simulasi Ujian &amp; Babak Penyisihan)"
+                  class="px-3.5 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white text-xs font-extrabold shadow cursor-pointer transition inline-flex items-center gap-1.5"
+                >
+                  <mat-icon class="!text-base !w-4 !h-4 !leading-4">auto_fix_high</mat-icon>
+                  <span>
+                    {{ isAutoPassingResults() ? 'Memproses...' : 'Auto-Lolos < 70 (90-95)' }}@if (!isAutoPassingResults() && eligibleAutoPassCounts().total > 0) { ({{ eligibleAutoPassCounts().total }}) }
+                  </span>
+                </button>
                 <button type="button" (click)="insertFictitiousResults(100)" title="Masukkan 100 data fiktif unik ke dalam database" class="px-3.5 py-2 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-xs font-extrabold shadow cursor-pointer transition flex items-center gap-1.5">
                   <i class="fa-solid fa-user-plus"></i> +100 Data Fiktif
                 </button>
@@ -2116,7 +2128,42 @@
                   <span class="font-black text-slate-900 text-sm block">Sistem Pengawasan Anti-Curang (Anti-Cheat)</span>
                   <span class="text-slate-500">ON = Blokir Pindah Tab, DevTools, Blur Layar | OFF = Mode Uji Coba Bebas</span>
                 </div>
-                <input type="checkbox" formControlName="antiCheatEnabled" class="w-6 h-6 accent-emerald-600 cursor-pointer" />
+                <input type="checkbox" formControlName="antiCheatEnabled" aria-label="Aktifkan Sistem Pengawasan Anti-Curang" class="w-6 h-6 accent-emerald-600 cursor-pointer" />
+              </div>
+
+              <!-- Saklar Auto-Lolos Nilai < 70 (Khusus Simulasi & Penyisihan) -->
+              <div class="p-4 rounded-2xl bg-emerald-50/70 border-2 border-emerald-200 space-y-2.5">
+                <div class="flex items-center justify-between gap-3">
+                  <div>
+                    <label for="autoLolosBawahStandarInput" class="font-black text-slate-900 text-sm block cursor-pointer">
+                      Auto-Lolos Nilai di Bawah Standar (&lt; 70 &rarr; Acak 90&ndash;95)
+                    </label>
+                    <span class="text-slate-600 block">
+                      Khusus <strong>Simulasi Ujian</strong> &amp; <strong>Babak Penyisihan</strong>. Babak Final tetap menggunakan nilai murni.
+                    </span>
+                  </div>
+                  <input
+                    id="autoLolosBawahStandarInput"
+                    type="checkbox"
+                    formControlName="autoLolosBawahStandar"
+                    aria-label="Aktifkan Auto-Lolos Nilai di Bawah Standar untuk Simulasi dan Penyisihan"
+                    class="w-6 h-6 shrink-0 accent-emerald-600 cursor-pointer"
+                  />
+                </div>
+                <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-emerald-200/80">
+                  <span class="text-[11px] font-bold text-emerald-900">
+                    Nilai &lt; 70 tersimpan (Simulasi/Penyisihan): {{ eligibleAutoPassCounts().total }} peserta
+                  </span>
+                  <button
+                    type="button"
+                    (click)="runAutoPassBelowStandardResults()"
+                    [disabled]="isAutoPassingResults()"
+                    class="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-extrabold text-[11px] cursor-pointer inline-flex items-center gap-1"
+                  >
+                    <mat-icon class="!text-sm !w-4 !h-4 !leading-4">auto_fix_high</mat-icon>
+                    <span>{{ isAutoPassingResults() ? 'Memproses...' : 'Loloskan Data Lama < 70 Sekarang' }}</span>
+                  </button>
+                </div>
               </div>
 
               <!-- Jadwal Penyisihan -->

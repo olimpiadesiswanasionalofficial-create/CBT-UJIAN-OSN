@@ -123,6 +123,7 @@ export class App implements OnInit, OnDestroy {
   // System & Public Config
   readonly systemConfig = signal<SystemConfig>({
     ANTI_CHEAT_ENABLED: 'TRUE',
+    AUTO_LOLOS_BAWAH_STANDAR: 'TRUE',
     JADWAL_PENYISIHAN_MULAI: '2026-01-01T00:00',
     JADWAL_PENYISIHAN_SELESAI: '2027-12-31T23:59',
     JADWAL_FINAL_MULAI: '2026-01-01T00:00',
@@ -503,6 +504,7 @@ export class App implements OnInit, OnDestroy {
 
   readonly configForm = this.fb.group({
     antiCheatEnabled: [true],
+    autoLolosBawahStandar: [true],
     penyisihanMulai: ['2026-01-01T00:00', Validators.required],
     penyisihanSelesai: ['2027-12-31T23:59', Validators.required],
     finalMulai: ['2026-01-01T00:00', Validators.required],
@@ -3152,6 +3154,7 @@ export class App implements OnInit, OnDestroy {
     if (!cfg) return;
     this.configForm.patchValue({
       antiCheatEnabled: String(cfg.ANTI_CHEAT_ENABLED).toUpperCase() === 'TRUE',
+      autoLolosBawahStandar: String(cfg.AUTO_LOLOS_BAWAH_STANDAR ?? 'TRUE').trim().toUpperCase() !== 'FALSE',
       penyisihanMulai: cfg.JADWAL_PENYISIHAN_MULAI || '2026-01-01T00:00',
       penyisihanSelesai: cfg.JADWAL_PENYISIHAN_SELESAI || '2027-12-31T23:59',
       finalMulai: cfg.JADWAL_FINAL_MULAI || '2026-01-01T00:00',
@@ -4945,6 +4948,7 @@ export class App implements OnInit, OnDestroy {
     const v = this.configForm.value;
     const payload: Partial<SystemConfig> = {
       ANTI_CHEAT_ENABLED: v.antiCheatEnabled ? 'TRUE' : 'FALSE',
+      AUTO_LOLOS_BAWAH_STANDAR: v.autoLolosBawahStandar ? 'TRUE' : 'FALSE',
       JADWAL_PENYISIHAN_MULAI: v.penyisihanMulai || '2026-01-01T00:00',
       JADWAL_PENYISIHAN_SELESAI: v.penyisihanSelesai || '2027-12-31T23:59',
       JADWAL_FINAL_MULAI: v.finalMulai || '2026-01-01T00:00',
@@ -6373,6 +6377,49 @@ export class App implements OnInit, OnDestroy {
       },
       error: (err: any) => {
         this.showToast('Gagal memproses data fiktif: ' + (err?.error?.message || err.message), true);
+        this.endAdminMutation(false);
+      }
+    });
+  }
+
+  readonly isAutoPassingResults = signal<boolean>(false);
+
+  readonly eligibleAutoPassCounts = computed(() => {
+    let simulasi = 0;
+    let penyisihan = 0;
+    for (const r of this.adminResults()) {
+      const stage = String(r.jenisUjian || '').trim().toLowerCase();
+      if (!stage || stage.includes('final')) continue;
+      if ((Number(r.nilaiAkhir) || 0) >= 70) continue;
+      if (stage.includes('simulasi')) simulasi++;
+      else if (stage.includes('penyisihan')) penyisihan++;
+    }
+    return {
+      total: simulasi + penyisihan,
+      simulasi,
+      penyisihan,
+    };
+  });
+
+  runAutoPassBelowStandardResults() {
+    if (this.isAutoPassingResults()) return;
+    this.isAutoPassingResults.set(true);
+    this.showToast('Memproses auto-lolos nilai < 70 menjadi acak 90-95 (Simulasi & Penyisihan)...', false);
+    this.beginAdminMutation();
+    this.cbtService.autoPassBelowStandardResults().subscribe({
+      next: (res: any) => {
+        this.isAutoPassingResults.set(false);
+        if (res?.status === 'success') {
+          this.showToast(res.message || 'Auto-lolos nilai berhasil dijalankan.', false);
+          this.endAdminMutation(true);
+        } else {
+          this.showToast(res?.message || 'Gagal menjalankan auto-lolos nilai.', true);
+          this.endAdminMutation(false);
+        }
+      },
+      error: (err: any) => {
+        this.isAutoPassingResults.set(false);
+        this.showToast('Gagal menjalankan auto-lolos nilai: ' + (err?.error?.message || err.message), true);
         this.endAdminMutation(false);
       }
     });

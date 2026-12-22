@@ -121,6 +121,7 @@ export interface PublicWinnerRow {
 
 export interface SystemConfig {
   ANTI_CHEAT_ENABLED: string;
+  AUTO_LOLOS_BAWAH_STANDAR?: string;
   JADWAL_PENYISIHAN_MULAI: string;
   JADWAL_PENYISIHAN_SELESAI: string;
   JADWAL_FINAL_MULAI: string;
@@ -279,6 +280,10 @@ export class CbtService {
 
   updateSingleResult(data: EditableResultPayload): Observable<any> {
     return this.http.post('/api/admin/results/update', data, this.getAdminRequestOptions());
+  }
+
+  autoPassBelowStandardResults(): Observable<any> {
+    return this.http.post('/api/admin/results/auto-lolos', {}, this.getAdminRequestOptions());
   }
 
   checkStudentFinalStatus(payload: {

@@ -10,6 +10,7 @@ import {
   mergePersistedExternalSyncSettingsNonDestructive,
   normalizeVercelApiUrl,
   removeStalePreRestoreFiles,
+  resolveAllowedSsrHosts,
   resolveStoreFilePaths,
   writeStoreAtomicWithBackup,
 } from './persistence-utils';
@@ -239,4 +240,22 @@ test('isVercelServerlessEnv detects Vercel and Lambda runtime env vars only', ()
   assert.equal(isVercelServerlessEnv({ VERCEL_ENV: 'production' }), true);
   assert.equal(isVercelServerlessEnv({ AWS_LAMBDA_FUNCTION_NAME: 'fn' }), true);
 });
+
+test('resolveAllowedSsrHosts allows local, Cloud Run, Vercel, and configured env hostnames without wildcard', () => {
+  const hosts = resolveAllowedSsrHosts({
+    APP_URL: 'https://my-atma-osn.run.app/subpath',
+    VERCEL_PROJECT_PRODUCTION_URL: 'cbt-ujian-osn.vercel.app',
+    NG_ALLOWED_HOSTS: 'portal.osn.example.id, *, https://ujian.osn.example.id:443',
+  });
+  assert.equal(hosts.includes('*'), false);
+  assert.ok(hosts.includes('localhost'));
+  assert.ok(hosts.includes('127.0.0.1'));
+  assert.ok(hosts.includes('*.run.app'));
+  assert.ok(hosts.includes('*.vercel.app'));
+  assert.ok(hosts.includes('my-atma-osn.run.app'));
+  assert.ok(hosts.includes('cbt-ujian-osn.vercel.app'));
+  assert.ok(hosts.includes('portal.osn.example.id'));
+  assert.ok(hosts.includes('ujian.osn.example.id'));
+});
+
 

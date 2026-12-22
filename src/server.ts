@@ -6,7 +6,8 @@ import {
 } from '@angular/ssr/node';
 import express from 'express';
 import fs from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   buildAdminSessionCookie,
   clearAdminSessionCookie,
@@ -26,6 +27,7 @@ import {
 import {
   isVercelServerlessEnv,
   normalizeVercelApiUrl,
+  resolveAllowedSsrHosts,
 } from './server/persistence-utils.js';
 
 const browserDistFolder = join(import.meta.dirname, '../browser');
@@ -54,7 +56,10 @@ const requireAdmin: express.RequestHandler = (req, res, next) => {
 
 const app = express();
 app.set('trust proxy', 1);
-const angularApp = new AngularNodeAppEngine();
+const angularApp = new AngularNodeAppEngine({
+  allowedHosts: resolveAllowedSsrHosts(),
+  trustProxyHeaders: true,
+});
 
 // Body parser for JSON (up to 50mb for Full DB Restore), URL-encoded, and simple-CORS text/plain JSON webhooks
 app.use(express.json({ limit: '50mb' }));
@@ -132,6 +137,10 @@ app.use(
   ],
   openCorsMiddleware
 );
+
+app.get('/healthz', (_req, res) => {
+  res.status(200).json({ status: 'ok' });
+});
 
 app.get('/robots.txt', (_req, res) => {
   res.type('text/plain').send('User-agent: *\nAllow: /\n');
@@ -524,6 +533,16 @@ app.post('/api/admin/results/update', requireAdmin, (req, res) => {
       res.status((result as { statusCode?: number }).statusCode || 400).json(result);
       return;
     }
+    res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+// Automatically upgrade all existing Simulasi & Penyisihan results below 70 to random 90-95 (Babak Final untouched)
+app.post('/api/admin/results/auto-lolos', requireAdmin, (_req, res) => {
+  try {
+    const result = cbtStorage.autoPassBelowStandardResults();
     res.json(result);
   } catch (err: any) {
     res.status(500).json({ status: 'error', message: err.message });
@@ -1406,15 +1425,33 @@ app.use((req, res, next) => {
 
 // Server listener (production standalone server starts periodic 2-way auto-sync immediately on boot;
 // never trigger background timers/network calls at module load time during ng build SSR route extraction)
-if ((isMainModule(import.meta.url) || process.env['pm_id']) && !isVercelServerlessEnv()) {
+const isDirectServerEntry = (() => {
+  if (isMainModule(import.meta.url) || Boolean(process.env['pm_id'])) {
+    return true;
+  }
+  const argv1 = process.argv[1];
+  if (!argv1 || !import.meta.url.startsWith('file:')) {
+    return false;
+  }
+  try {
+    return resolve(argv1) === resolve(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+
+if (isDirectServerEntry && !isVercelServerlessEnv() && !process.env['NODE_TEST_CONTEXT']) {
+  process.on('unhandledRejection', (reason) => {
+    console.error('[Server] Non-fatal unhandled rejection:', reason);
+  });
   const port = Number(process.env['PORT']) || 3000;
   app.listen(port, '0.0.0.0', (error) => {
     if (error) {
       throw error;
     }
+    console.log(`Node Express server listening on http://0.0.0.0:${port}`);
     devAutoSyncBootstrapped = true;
     cbtStorage.startPeriodicAutoSync(45_000);
-    console.log(`Node Express server listening on http://0.0.0.0:${port}`);
   });
 }
 

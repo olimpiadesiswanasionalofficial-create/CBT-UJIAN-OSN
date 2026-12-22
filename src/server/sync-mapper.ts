@@ -182,6 +182,7 @@ export interface SyncLogEntry {
 
 export interface PublicSafeConfig {
   ANTI_CHEAT_ENABLED: string;
+  AUTO_LOLOS_BAWAH_STANDAR?: string;
   JADWAL_PENYISIHAN_MULAI: string;
   JADWAL_PENYISIHAN_SELESAI: string;
   JADWAL_FINAL_MULAI: string;
@@ -375,6 +376,7 @@ export function formatScheduleLabel(startIso: string, endIso: string): string {
 export function buildPublicSafeConfig(config: SystemConfig): PublicSafeConfig {
   return {
     ANTI_CHEAT_ENABLED: config.ANTI_CHEAT_ENABLED,
+    AUTO_LOLOS_BAWAH_STANDAR: config.AUTO_LOLOS_BAWAH_STANDAR ?? 'TRUE',
     JADWAL_PENYISIHAN_MULAI: config.JADWAL_PENYISIHAN_MULAI,
     JADWAL_PENYISIHAN_SELESAI: config.JADWAL_PENYISIHAN_SELESAI,
     JADWAL_FINAL_MULAI: config.JADWAL_FINAL_MULAI,
@@ -1194,6 +1196,7 @@ export function mergeIncomingScheduleConfig(
   if (safeCfg) {
     const allowedKeys: (keyof SystemConfig)[] = [
       'ANTI_CHEAT_ENABLED',
+      'AUTO_LOLOS_BAWAH_STANDAR',
       'JADWAL_PENYISIHAN_MULAI',
       'JADWAL_PENYISIHAN_SELESAI',
       'JADWAL_FINAL_MULAI',

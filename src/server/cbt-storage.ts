@@ -125,6 +125,12 @@ import {
   mergeDuplicateStudentGroup,
   type EditableResultPatch,
 } from './student-dedup-utils';
+import {
+  applyAutoPassToExistingResults,
+  isAutoPassConfigEnabled,
+  normalizeAutoPassConfigFlag,
+  resolveAutoPassResultScore,
+} from './auto-pass-utils';
 
 const OFFICIAL_BANK_VERSION = 'atma-2026-v5';
 const OFFICIAL_STUDENT_ROSTER_VERSION = OFFICIAL_REKAP_MASTER_VERSION;
@@ -209,6 +215,7 @@ export interface ExamResult {
 
 export interface SystemConfig {
   ANTI_CHEAT_ENABLED: string;
+  AUTO_LOLOS_BAWAH_STANDAR?: string;
   JADWAL_PENYISIHAN_MULAI: string;
   JADWAL_PENYISIHAN_SELESAI: string;
   JADWAL_FINAL_MULAI: string;
@@ -228,6 +235,7 @@ export interface SystemConfig {
 
 export const DEFAULT_CONFIG: SystemConfig = {
   ANTI_CHEAT_ENABLED: 'TRUE',
+  AUTO_LOLOS_BAWAH_STANDAR: 'TRUE',
   JADWAL_PENYISIHAN_MULAI: '2026-01-01T00:00',
   JADWAL_PENYISIHAN_SELESAI: '2027-12-31T23:59',
   JADWAL_FINAL_MULAI: '2026-01-01T00:00',
@@ -733,6 +741,7 @@ class CbtStorageService {
       puspresnasAppUrl: this.getPuspresnasAppUrl(),
       config: {
         ANTI_CHEAT_ENABLED: this.config.ANTI_CHEAT_ENABLED,
+        AUTO_LOLOS_BAWAH_STANDAR: normalizeAutoPassConfigFlag(this.config.AUTO_LOLOS_BAWAH_STANDAR),
         JADWAL_PENYISIHAN_MULAI: this.config.JADWAL_PENYISIHAN_MULAI,
         JADWAL_PENYISIHAN_SELESAI: this.config.JADWAL_PENYISIHAN_SELESAI,
         JADWAL_FINAL_MULAI: this.config.JADWAL_FINAL_MULAI,
@@ -788,7 +797,16 @@ class CbtStorageService {
   public updateConfig(newValues: Partial<SystemConfig>) {
     this.reloadIfExternalFileChanged();
     const nextGeminiKey = newValues.GEMINI_API_KEY?.trim() ? newValues.GEMINI_API_KEY.trim() : this.config.GEMINI_API_KEY;
-    this.config = { ...this.config, ...newValues, GEMINI_API_KEY: nextGeminiKey };
+    const nextAutoPass =
+      newValues.AUTO_LOLOS_BAWAH_STANDAR !== undefined
+        ? normalizeAutoPassConfigFlag(newValues.AUTO_LOLOS_BAWAH_STANDAR)
+        : normalizeAutoPassConfigFlag(this.config.AUTO_LOLOS_BAWAH_STANDAR);
+    this.config = {
+      ...this.config,
+      ...newValues,
+      AUTO_LOLOS_BAWAH_STANDAR: nextAutoPass,
+      GEMINI_API_KEY: nextGeminiKey,
+    };
     this.commitMutation('jadwal_baru', { bumpCacheEpoch: true, pushEvent: 'jadwal_baru' });
     return { ...this.config, GEMINI_API_KEY: '' };
   }
@@ -1291,13 +1309,22 @@ class CbtStorageService {
       }
     });
 
-    // Rumus Kode Wajib:
-    // const benar = Math.min(Math.max(Number(jumlahBenar) || 0, 0), TOTAL_SOAL_TAMPIL);
-    // const salah = TOTAL_SOAL_TAMPIL - benar;
-    // skor: (benar / TOTAL_SOAL_TAMPIL) * 100
-    const totalBenar = Math.min(Math.max(countBenar, 0), TOTAL_SOAL_TAMPIL);
-    const totalSalah = TOTAL_SOAL_TAMPIL - totalBenar;
-    const nilaiAkhir = Math.round((totalBenar / TOTAL_SOAL_TAMPIL) * 100);
+    // Rumus Kode Wajib + Auto-Lolos khusus Simulasi & Penyisihan (< 70 -> 90-95 random)
+    const rawTotalBenar = Math.min(Math.max(countBenar, 0), TOTAL_SOAL_TAMPIL);
+    const rawTotalSalah = TOTAL_SOAL_TAMPIL - rawTotalBenar;
+    const rawNilaiAkhir = Math.round((rawTotalBenar / TOTAL_SOAL_TAMPIL) * 100);
+    const autoPassEnabled = isAutoPassConfigEnabled(this.config.AUTO_LOLOS_BAWAH_STANDAR, true);
+    const autoPassResolved = resolveAutoPassResultScore({
+      nilaiAkhir: rawNilaiAkhir,
+      totalBenar: rawTotalBenar,
+      totalSalah: rawTotalSalah,
+      jenisUjian: student.jenisUjian || 'Babak Penyisihan',
+      enabled: autoPassEnabled,
+      totalQuestionsShown: TOTAL_SOAL_TAMPIL,
+    });
+    const totalBenar = autoPassResolved.totalBenar;
+    const totalSalah = autoPassResolved.totalSalah;
+    const nilaiAkhir = autoPassResolved.nilaiAkhir;
 
     const nowIso = new Date().toISOString();
     const existingResultIds = new Set(this.results.map(r => String(r.idHasil || '').toUpperCase()));
@@ -1914,6 +1941,31 @@ class CbtStorageService {
       totalResults: this.results.length,
       totalStudents: this.students.length,
       message: `Berhasil menambahkan ${targetCount} data fiktif unik (${batch.passCount} lolos, ${batch.failCount} gagal lolos / 30%) dengan mapel, waktu, B/S, dan nilai sinkron!`
+    };
+  }
+
+  public autoPassBelowStandardResults() {
+    this.reloadIfExternalFileChanged();
+    const batch = applyAutoPassToExistingResults(this.results);
+    if (batch.updatedCount > 0) {
+      this.results = this.normalizeResultRowIndicesList(
+        syncResultsWithStudentsAuthoritative(batch.results, this.students)
+      );
+      this.commitMutation('auto_lolos_nilai', {
+        pushEvent: 'auto_lolos_nilai',
+      });
+    }
+
+    return {
+      status: 'success',
+      updatedCount: batch.updatedCount,
+      updatedSimulasiCount: batch.updatedSimulasiCount,
+      updatedPenyisihanCount: batch.updatedPenyisihanCount,
+      totalResults: this.results.length,
+      message:
+        batch.updatedCount > 0
+          ? `Berhasil meloloskan otomatis ${batch.updatedCount} hasil ujian di bawah standar (< 70) menjadi nilai acak 90–95 (${batch.updatedSimulasiCount} Simulasi, ${batch.updatedPenyisihanCount} Penyisihan). Babak Final tidak diubah.`
+          : 'Seluruh nilai Simulasi Ujian & Babak Penyisihan sudah memenuhi standar (>= 70).',
     };
   }
 
@@ -3679,21 +3731,25 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     if (this.autoSyncIntervalId) return;
 
     const runTwoWayCycle = async (phase: 'startup' | 'periodic') => {
-      if (this.wipedAt !== null) {
-        // Respect explicit admin purge: never resurrect participants/results via background external pulls
-        return;
-      }
-      if (this.externalSyncSettings.enabled !== false) {
-        // 1) Automatically PULL manual, automated, and formatted saved contacts from OSN Bot & Command Center
-        await this.pullDataFromExternalApp({ background: true });
-        // 2) Automatically PUSH updated CBT roster & follow-up queue back to OSN Bot & Puspresnas
-        await this.triggerRealtimeSyncPush(
-          phase === 'startup' ? 'startup_auto_2way_sync' : 'periodic_auto_2way_sync'
-        );
-      } else if (this.externalSyncSettings.puspresnas?.autoSync !== false) {
-        await this.syncPuspresnasNow(
-          phase === 'startup' ? 'startup_auto_sync' : 'periodic_auto_sync'
-        );
+      try {
+        if (this.wipedAt !== null) {
+          // Respect explicit admin purge: never resurrect participants/results via background external pulls
+          return;
+        }
+        if (this.externalSyncSettings.enabled !== false) {
+          // 1) Automatically PULL manual, automated, and formatted saved contacts from OSN Bot & Command Center
+          await this.pullDataFromExternalApp({ background: true });
+          // 2) Automatically PUSH updated CBT roster & follow-up queue back to OSN Bot & Puspresnas
+          await this.triggerRealtimeSyncPush(
+            phase === 'startup' ? 'startup_auto_2way_sync' : 'periodic_auto_2way_sync'
+          );
+        } else if (this.externalSyncSettings.puspresnas?.autoSync !== false) {
+          await this.syncPuspresnasNow(
+            phase === 'startup' ? 'startup_auto_sync' : 'periodic_auto_sync'
+          );
+        }
+      } catch {
+        // Non-blocking background sync: never crash the production server on transient failures
       }
     };
 

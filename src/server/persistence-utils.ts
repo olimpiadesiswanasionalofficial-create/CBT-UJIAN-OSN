@@ -52,6 +52,64 @@ export function normalizeVercelApiUrl(rawUrl: string | undefined): string {
   return query ? `${pathname}?${query}` : pathname;
 }
 
+/**
+ * Computes the safe list of allowed hostnames for AngularNodeAppEngine SSR
+ * across local dev, AI Studio Publish (Cloud Run), and Vercel deployments.
+ */
+export function resolveAllowedSsrHosts(
+  env: Record<string, string | undefined> = process.env
+): string[] {
+  const hostSet = new Set<string>([
+    'localhost',
+    '127.0.0.1',
+    '0.0.0.0',
+    '::1',
+    '[::1]',
+    '*.run.app',
+    '*.a.run.app',
+    '*.cloud.run',
+    '*.googleusercontent.com',
+    '*.ai.studio',
+    '*.aistudio.google.com',
+    '*.vercel.app',
+    '*.vercel.sh',
+    '*.web.app',
+    '*.firebaseapp.com',
+  ]);
+
+  const addHostFromUrlOrName = (raw: string | undefined) => {
+    const val = String(raw || '').trim();
+    if (!val) return;
+    try {
+      const parsed = new URL(val.includes('://') ? val : `https://${val}`);
+      if (parsed.hostname) {
+        hostSet.add(parsed.hostname.toLowerCase());
+      }
+    } catch {
+      const cleaned = val.split('/')[0]?.split(':')[0]?.trim().toLowerCase();
+      if (cleaned && cleaned !== '*') {
+        hostSet.add(cleaned);
+      }
+    }
+  };
+
+  addHostFromUrlOrName(env['APP_URL']);
+  addHostFromUrlOrName(env['VERCEL_URL']);
+  addHostFromUrlOrName(env['VERCEL_PROJECT_PRODUCTION_URL']);
+  addHostFromUrlOrName(env['VERCEL_BRANCH_URL']);
+
+  const extraHosts = String(env['NG_ALLOWED_HOSTS'] || '')
+    .split(',')
+    .map((h) => h.trim())
+    .filter(Boolean);
+  for (const h of extraHosts) {
+    if (h === '*') continue;
+    addHostFromUrlOrName(h);
+  }
+
+  return Array.from(hostSet);
+}
+
 export interface ResolvedStorePaths {
   primaryPath: string;
   backupPath: string;
