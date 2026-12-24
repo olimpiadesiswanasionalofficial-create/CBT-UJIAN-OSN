@@ -892,8 +892,8 @@
               <input type="password" formControlName="password" placeholder="Masukkan Password Admin" class="w-full px-4 py-2.5 rounded-xl border border-slate-300 text-sm font-semibold" />
             </div>
 
-            <button type="submit" class="w-full py-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold text-sm shadow-lg cursor-pointer">
-              <i class="fa-solid fa-gauge-high mr-1"></i> MASUK DASHBOARD ADMIN PUSAT
+            <button type="submit" [disabled]="isLoggingInAdmin()" class="w-full py-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-slate-950 font-extrabold text-sm shadow-lg cursor-pointer">
+              <i class="fa-solid fa-gauge-high mr-1"></i> {{ isLoggingInAdmin() ? 'MEMPROSES LOGIN ADMIN...' : 'MASUK DASHBOARD ADMIN PUSAT' }}
             </button>
           </form>
         }
@@ -1399,7 +1399,7 @@
                     <th class="p-3 text-center">Benar / Salah</th>
                     <th class="p-3 text-center">Waktu Kerja</th>
                     <th class="p-3 text-center">Nilai Akhir</th>
-                    <th class="p-3 text-center">Aksi Edit, WA & Hapus</th>
+                    <th class="p-3 text-center">Aksi, Konfirmasi &amp; Follow Up WA</th>
                   </tr>
                 </thead>
                 <tbody class="divide-y divide-slate-100">
@@ -1440,27 +1440,68 @@
                           </span>
                         }
                       </td>
-                      <td class="p-3 text-center">
-                        <div class="flex items-center justify-center gap-1.5 flex-wrap">
-                          <button
-                            type="button"
-                            (click)="openEditResult(r)"
-                            title="Edit Rekapitulasi Nilai"
-                            [attr.aria-label]="'Edit nilai ' + r.namaAnak + ' ' + r.mataPelajaran"
-                            class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-800 font-bold cursor-pointer transition"
-                          >
-                            <mat-icon class="!text-sm !w-4 !h-4 !leading-4">edit</mat-icon>
-                            <span>Edit</span>
-                          </button>
-                          <button type="button" (click)="downloadCertificateFromResult(r)" title="Unduh E-Sertifikat Peserta" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold cursor-pointer shadow-xs">
-                            <i class="fa-solid fa-award mr-1"></i>Sertifikat
-                          </button>
-                          <button type="button" (click)="sendWhatsAppCRM(r.tokenAkses)" title="Kirim WA" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer">
-                            <i class="fa-brands fa-whatsapp"></i>
-                          </button>
-                          <button type="button" (click)="deleteSingleResult(r)" title="Hapus Data Hasil Ujian Ini" class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer shadow-xs">
-                            <i class="fa-solid fa-trash mr-1"></i>Hapus
-                          </button>
+                      <td class="p-3 text-center min-w-[230px]">
+                        <div class="flex flex-col items-center gap-1.5">
+                          <div class="flex items-center justify-center gap-1.5 flex-wrap">
+                            <button
+                              type="button"
+                              (click)="openEditResult(r)"
+                              title="Edit Rekapitulasi Nilai"
+                              [attr.aria-label]="'Edit nilai ' + r.namaAnak + ' ' + r.mataPelajaran"
+                              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-100 hover:bg-blue-200 text-blue-800 font-bold cursor-pointer transition"
+                            >
+                              <mat-icon class="!text-sm !w-4 !h-4 !leading-4">edit</mat-icon>
+                              <span>Edit</span>
+                            </button>
+                            <button type="button" (click)="downloadCertificateFromResult(r)" title="Unduh E-Sertifikat Peserta" class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold cursor-pointer shadow-xs">
+                              <i class="fa-solid fa-award mr-1"></i>Sertifikat
+                            </button>
+                            <button
+                              type="button"
+                              (click)="sendResultScoreConfirmationWA(r)"
+                              title="Kirim WA Konfirmasi Nilai Peserta"
+                              [attr.aria-label]="'Kirim WA konfirmasi nilai ' + r.namaAnak + ' ' + r.mataPelajaran"
+                              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold cursor-pointer shadow-xs transition"
+                            >
+                              <i class="fa-brands fa-whatsapp"></i>
+                              <span>Konfirmasi Nilai</span>
+                            </button>
+                            <button type="button" (click)="deleteSingleResult(r)" title="Hapus Data Hasil Ujian Ini" class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer shadow-xs">
+                              <i class="fa-solid fa-trash mr-1"></i>Hapus
+                            </button>
+                          </div>
+                          <div class="flex items-center justify-center gap-1 flex-wrap pt-1 border-t border-slate-200/80 w-full">
+                            <button
+                              type="button"
+                              (click)="sendResultFollowUpWA(r, 'SIMULASI_TO_PENYISIHAN')"
+                              title="Follow Up WA: Berhasil menyelesaikan Babak Simulasi &amp; bisa lanjut mengerjakan Babak Penyisihan"
+                              [attr.aria-label]="'Follow up WA simulasi ke penyisihan ' + r.namaAnak"
+                              class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-teal-600 hover:bg-teal-700 text-white text-[10px] font-bold cursor-pointer shadow-xs transition"
+                            >
+                              <i class="fa-brands fa-whatsapp"></i>
+                              <span>FU Simulasi→Penyisihan</span>
+                            </button>
+                            <button
+                              type="button"
+                              (click)="sendResultFollowUpWA(r, 'PENYISIHAN_TO_FINAL')"
+                              title="Follow Up WA: Berhasil menyelesaikan Babak Penyisihan &amp; bisa lanjut mengerjakan Babak Final"
+                              [attr.aria-label]="'Follow up WA penyisihan ke final ' + r.namaAnak"
+                              class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-sky-600 hover:bg-sky-700 text-white text-[10px] font-bold cursor-pointer shadow-xs transition"
+                            >
+                              <i class="fa-brands fa-whatsapp"></i>
+                              <span>FU Penyisihan→Final</span>
+                            </button>
+                            <button
+                              type="button"
+                              (click)="sendResultFollowUpWA(r, 'OFFER_FINAL_TICKET')"
+                              title="Follow Up WA: Penawaran membantu pendaftaran Tiket Babak Final"
+                              [attr.aria-label]="'Follow up WA penawaran tiket final ' + r.namaAnak"
+                              class="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold cursor-pointer shadow-xs transition"
+                            >
+                              <i class="fa-brands fa-whatsapp"></i>
+                              <span>FU Tawar Tiket Final</span>
+                            </button>
+                          </div>
                         </div>
                       </td>
                     </tr>
@@ -4787,136 +4828,65 @@
         </div>
       </div>
 
-      <!-- Public Table: Strictly ONLY ALLOWED COLUMNS (No sensitive data) -->
+      <!-- Public List: Strictly Compact 8-Field View (No sensitive data, no view toggle) -->
       <div
         data-testid="public-winners-scroll-body"
-        [class]="publicWinnersMobileView() === 'card' ? 'p-2.5 sm:p-6 flex-1 min-h-0 overflow-y-auto overflow-x-hidden' : 'p-2.5 sm:p-6 flex-1 min-h-0 flex flex-col overflow-y-auto overflow-x-hidden'"
+        class="p-2.5 sm:p-6 flex-1 min-h-0 overflow-y-auto overflow-x-hidden"
       >
-        <!-- Mobile Helper Bar: Scroll Cue & Tabel/Ringkas Toggle -->
-        <div class="flex md:hidden items-center justify-between gap-2 mb-2 px-3 py-2 rounded-xl bg-blue-50 border border-blue-200 text-[11px] text-blue-950 shrink-0">
-          @if (publicWinnersMobileView() === 'table') {
-            <span class="font-bold flex items-center gap-1.5 leading-tight">
-              <i class="fa-solid fa-up-down-left-right text-blue-600 shrink-0"></i>
-              <span>Geser kiri/kanan &amp; atas/bawah pada tabel</span>
-            </span>
-          } @else {
-            <span class="font-bold flex items-center gap-1.5 leading-tight">
-              <i class="fa-solid fa-mobile-screen-button text-blue-600 shrink-0"></i>
-              <span>Tampilan Ringkas Mobile (8 kolom utuh)</span>
-            </span>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          @for (row of publicFilteredResults(); track row.no) {
+            <div class="rounded-2xl border border-slate-200 bg-white p-3 shadow-xs space-y-2">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <div class="flex flex-wrap items-center gap-1.5 mb-0.5">
+                    <span class="px-1.5 py-0.5 rounded bg-slate-900 text-white font-black text-[10px]">#{{ row.no }}</span>
+                    <span class="px-2 py-0.5 rounded bg-blue-100 text-blue-900 font-bold text-[10px] truncate">{{ row.kategoriJenjang }}</span>
+                  </div>
+                  <p class="font-black text-slate-900 text-xs leading-snug">{{ row.namaPeserta }}</p>
+                  <p class="font-semibold text-slate-600 text-[11px] leading-snug">{{ row.asalSekolah }}</p>
+                </div>
+                <div class="text-right shrink-0 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5">
+                  <span class="block text-[9px] font-bold uppercase text-slate-500">Nilai</span>
+                  <span class="font-mono font-black text-blue-950 text-base leading-none">{{ row.nilaiAkhir }}</span>
+                </div>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-[11px]">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="font-bold text-indigo-700">{{ row.mataPelajaran }}</span>
+                  <span class="text-slate-300">•</span>
+                  <span class="font-medium text-slate-600">{{ row.babak }}</span>
+                </div>
+                <span [class]="row.isLolos ? 'px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-black text-[10px]' : 'px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-bold text-[10px]'">
+                  {{ row.statusLolos }}
+                </span>
+              </div>
+            </div>
+          } @empty {
+            <div class="md:col-span-2 p-8 text-center text-slate-400 font-bold text-xs border border-slate-200 rounded-2xl bg-white">
+              Tidak ada data peserta ditemukan pada kriteria pencarian ini.
+            </div>
           }
-          <div class="inline-flex rounded-lg bg-white border border-blue-200 p-0.5 shrink-0">
-            <button
-              type="button"
-              (click)="publicWinnersMobileView.set('table')"
-              [class]="publicWinnersMobileView() === 'table' ? 'px-2.5 py-1 rounded-md bg-blue-900 text-white font-extrabold text-[10px] cursor-pointer transition' : 'px-2.5 py-1 rounded-md text-slate-600 font-bold text-[10px] cursor-pointer transition'">
-              Tabel
-            </button>
-            <button
-              type="button"
-              (click)="publicWinnersMobileView.set('card')"
-              [class]="publicWinnersMobileView() === 'card' ? 'px-2.5 py-1 rounded-md bg-blue-900 text-white font-extrabold text-[10px] cursor-pointer transition' : 'px-2.5 py-1 rounded-md text-slate-600 font-bold text-[10px] cursor-pointer transition'">
-              Ringkas
-            </button>
-          </div>
         </div>
-
-        <!-- Full Intact Table View (Unified 2D Scroll: Left/Right + Up/Down with sticky thead) -->
-        <div
-          data-testid="public-winners-table-scroll"
-          [class]="publicWinnersMobileView() === 'card' ? 'hidden md:block flex-1 min-h-[240px] w-full max-w-full border border-slate-200 rounded-2xl shadow-xs bg-white mobile-2d-scroll' : 'block flex-1 min-h-[240px] w-full max-w-full border border-slate-200 rounded-2xl shadow-xs bg-white mobile-2d-scroll'"
-        >
-          <table class="w-max min-w-[820px] md:min-w-full text-[11px] sm:text-xs text-left border-collapse">
-            <thead class="bg-slate-900 text-white text-[10px] sm:text-[11px] uppercase font-black sticky top-0 z-20">
-              <tr>
-                <th class="bg-slate-900 px-2.5 py-3 sm:p-3 text-center w-11 whitespace-nowrap">No</th>
-                <th class="bg-slate-900 px-3 py-3 sm:p-3 whitespace-nowrap min-w-[165px]">Nama Peserta</th>
-                <th class="bg-slate-900 px-3 py-3 sm:p-3 whitespace-nowrap min-w-[165px]">Asal Sekolah</th>
-                <th class="bg-slate-900 px-3 py-3 sm:p-3 whitespace-nowrap">Kategori Jenjang</th>
-                <th class="bg-slate-900 px-3 py-3 sm:p-3 whitespace-nowrap">Mata Pelajaran</th>
-                <th class="bg-slate-900 px-3 py-3 sm:p-3 whitespace-nowrap">Babak</th>
-                <th class="bg-slate-900 px-2.5 py-3 sm:p-3 text-center whitespace-nowrap">Nilai Akhir</th>
-                <th class="bg-slate-900 px-3 py-3 sm:p-3 text-center whitespace-nowrap">Status Kelulusan</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-slate-100">
-              @for (row of publicFilteredResults(); track row.no) {
-                <tr class="hover:bg-slate-50 transition">
-                  <td class="px-2.5 py-2.5 sm:p-3 text-center font-bold text-slate-500 whitespace-nowrap">{{ row.no }}</td>
-                  <td class="px-3 py-2.5 sm:p-3 font-black text-slate-900">{{ row.namaPeserta }}</td>
-                  <td class="px-3 py-2.5 sm:p-3 font-semibold text-slate-700">{{ row.asalSekolah }}</td>
-                  <td class="px-3 py-2.5 sm:p-3 whitespace-nowrap">
-                    <span class="inline-block px-2 py-0.5 rounded bg-blue-100 text-blue-900 font-bold text-[10px] whitespace-nowrap">{{ row.kategoriJenjang }}</span>
-                  </td>
-                  <td class="px-3 py-2.5 sm:p-3 font-bold text-indigo-700 whitespace-nowrap">{{ row.mataPelajaran }}</td>
-                  <td class="px-3 py-2.5 sm:p-3 font-medium text-slate-600 whitespace-nowrap">{{ row.babak }}</td>
-                  <td class="px-2.5 py-2.5 sm:p-3 text-center font-mono font-black text-blue-950 text-sm whitespace-nowrap">{{ row.nilaiAkhir }}</td>
-                  <td class="px-3 py-2.5 sm:p-3 text-center whitespace-nowrap">
-                    <span [class]="row.isLolos ? 'inline-block px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 font-black text-[10px] whitespace-nowrap' : 'inline-block px-2.5 py-1 rounded-full bg-rose-100 text-rose-800 font-bold text-[10px] whitespace-nowrap'">
-                      {{ row.statusLolos }}
-                    </span>
-                  </td>
-                </tr>
-              } @empty {
-                <tr>
-                  <td colspan="8" class="p-8 text-center text-slate-400 font-bold">
-                    Tidak ada data peserta ditemukan pada kriteria pencarian ini.
-                  </td>
-                </tr>
-              }
-            </tbody>
-          </table>
-        </div>
-
-        <!-- Optional Compact Mobile View (No horizontal scroll needed) -->
-        @if (publicWinnersMobileView() === 'card') {
-          <div class="md:hidden space-y-2.5">
-            @for (row of publicFilteredResults(); track row.no) {
-              <div class="rounded-2xl border border-slate-200 bg-white p-3 shadow-xs space-y-2">
-                <div class="flex items-start justify-between gap-2">
-                  <div class="min-w-0">
-                    <div class="flex items-center gap-1.5 mb-0.5">
-                      <span class="px-1.5 py-0.5 rounded bg-slate-900 text-white font-black text-[10px]">#{{ row.no }}</span>
-                      <span class="px-2 py-0.5 rounded bg-blue-100 text-blue-900 font-bold text-[10px] truncate">{{ row.kategoriJenjang }}</span>
-                    </div>
-                    <p class="font-black text-slate-900 text-xs leading-snug">{{ row.namaPeserta }}</p>
-                    <p class="font-semibold text-slate-600 text-[11px] leading-snug">{{ row.asalSekolah }}</p>
-                  </div>
-                  <div class="text-right shrink-0 bg-slate-50 border border-slate-200 rounded-xl px-2.5 py-1.5">
-                    <span class="block text-[9px] font-bold uppercase text-slate-500">Nilai</span>
-                    <span class="font-mono font-black text-blue-950 text-base leading-none">{{ row.nilaiAkhir }}</span>
-                  </div>
-                </div>
-                <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-[11px]">
-                  <div class="flex flex-wrap items-center gap-1.5">
-                    <span class="font-bold text-indigo-700">{{ row.mataPelajaran }}</span>
-                    <span class="text-slate-300">•</span>
-                    <span class="font-medium text-slate-600">{{ row.babak }}</span>
-                  </div>
-                  <span [class]="row.isLolos ? 'px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-black text-[10px]' : 'px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-bold text-[10px]'">
-                    {{ row.statusLolos }}
-                  </span>
-                </div>
-              </div>
-            } @empty {
-              <div class="p-8 text-center text-slate-400 font-bold text-xs border border-slate-200 rounded-2xl bg-white">
-                Tidak ada data peserta ditemukan pada kriteria pencarian ini.
-              </div>
-            }
-          </div>
-        }
       </div>
 
-      <div class="px-6 py-3 bg-slate-100 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
-        <span class="text-slate-500 font-medium">Menampilkan {{ publicFilteredResults().length }} data hasil resmi terverifikasi.</span>
-        <div class="flex flex-wrap items-center gap-2">
-          <a [attr.href]="puspresnasAppUrl() || '#puspresnas-app'" [attr.target]="puspresnasAppUrl() ? '_blank' : null" rel="noopener noreferrer" (click)="handleOpenPuspresnasApp($event)" class="px-4 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 text-white font-extrabold inline-flex items-center gap-1.5 cursor-pointer">
-            <i class="fa-solid fa-certificate"></i> Cek Sertifikat Puspresnas
-          </a>
-          <button type="button" (click)="closePublicWinnersModal()" class="px-5 py-2 rounded-xl bg-blue-900 hover:bg-blue-800 text-white font-bold cursor-pointer">
-            Tutup Pengumuman
+      <div class="px-6 py-3 bg-slate-100 border-t border-slate-200 flex flex-wrap items-center justify-end gap-2 text-xs shrink-0">
+        @if (canRunAutoPassInModal()) {
+          <button
+            type="button"
+            (click)="runAutoPassBelowStandardResults()"
+            [disabled]="isAutoPassingResults()"
+            title="Otomatis loloskan peserta yang belum lolos (nilai < 70 menjadi acak 90-95) khusus Simulasi Ujian & Babak Penyisihan"
+            class="px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-60 text-white font-extrabold inline-flex items-center gap-1.5 cursor-pointer transition"
+          >
+            <mat-icon class="!text-base !w-4 !h-4 !leading-4">auto_fix_high</mat-icon>
+            <span>
+              {{ isAutoPassingResults() ? 'Memproses...' : 'Otomatis Loloskan (Simulasi & Penyisihan)' }}@if (!isAutoPassingResults() && eligibleAutoPassCounts().total > 0) { ({{ eligibleAutoPassCounts().total }}) }
+            </span>
           </button>
-        </div>
+        }
+        <button type="button" (click)="closePublicWinnersModal()" class="px-5 py-2 rounded-xl bg-blue-900 hover:bg-blue-800 text-white font-bold cursor-pointer">
+          Tutup Pengumuman
+        </button>
       </div>
 
     </div>

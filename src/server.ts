@@ -68,7 +68,8 @@ app.use(express.text({ type: 'text/plain', limit: '50mb' }));
 
 // Disable HTTP caching across all dynamic CBT API endpoints so dashboard & student states stay strictly fresh
 let devAutoSyncBootstrapped = false;
-app.use('/api', (_req, res, next) => {
+app.use('/api', (req, res, next) => {
+  cbtStorage.markRequestHost(String(req.headers['x-forwarded-host'] || req.headers.host || req.hostname || ''));
   if (
     !devAutoSyncBootstrapped &&
     !process.env['NODE_TEST_CONTEXT'] &&
@@ -382,26 +383,34 @@ app.post('/api/students/submit-exam', (req, res) => {
 
 // Admin login verification (HMAC-signed session token in HttpOnly cookie + Bearer response)
 app.post('/api/admin/login', (req, res) => {
-  const { username, password } = req.body || {};
-  const u = String(username || '').trim();
-  const p = String(password || '').trim();
+  try {
+    const { username, password } = req.body || {};
+    const u = String(username || '').trim();
+    const p = String(password || '').trim();
 
-  if (verifyAdminCredentials(u, p)) {
-    const { token: adminToken } = signAdminSessionToken(u);
-    res.setHeader(
-      'Set-Cookie',
-      buildAdminSessionCookie(adminToken, { secure: isSecureProxyRequest(req) })
-    );
-    res.json({
-      status: 'success',
-      adminName: 'Administrator Pusat OSN',
-      adminToken,
-      config: cbtStorage.getConfig(),
-    });
-  } else {
-    res.status(401).json({
+    if (verifyAdminCredentials(u, p)) {
+      const { token: adminToken } = signAdminSessionToken(u);
+      res.setHeader(
+        'Set-Cookie',
+        buildAdminSessionCookie(adminToken, { secure: isSecureProxyRequest(req) })
+      );
+      res.json({
+        status: 'success',
+        adminName: 'Administrator Pusat OSN',
+        adminToken,
+        config: cbtStorage.getConfig(),
+      });
+    } else {
+      res.status(401).json({
+        status: 'error',
+        message: 'Login Gagal: Username atau Password yang Anda masukkan salah!',
+      });
+    }
+  } catch (err: any) {
+    console.error('[Auth] Admin login error:', err);
+    res.status(500).json({
       status: 'error',
-      message: 'Login Gagal: Username atau Password yang Anda masukkan salah!',
+      message: 'Terjadi gangguan internal saat memproses login admin. Silakan coba lagi.',
     });
   }
 });
@@ -411,8 +420,8 @@ app.get('/api/admin/session', (req, res) => {
   const { token } = extractAdminTokenFromRequest(req);
   const session = verifyAdminSessionToken(token);
   if (!session) {
-    res.status(401).json({
-      status: 'error',
+    res.json({
+      status: 'ok',
       authenticated: false,
       message: 'Belum ada sesi admin aktif.',
     });
@@ -1361,6 +1370,16 @@ app.post('/api/admin/sync/pull', async (req, res) => {
     const includeAll = req.body?.includeAll !== false;
     const result = await cbtStorage.pullDataFromExternalApp({ includeAll });
     res.json(result);
+  } catch (err: any) {
+    res.status(500).json({ status: 'error', message: err.message });
+  }
+});
+
+app.post('/api/admin/sync/from-primary', requireAdmin, async (req, res) => {
+  try {
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || req.hostname || '');
+    const result = await cbtStorage.syncFromPrimarySource({ force: true, requestHost: host });
+    res.status(result.status === 'error' ? 502 : 200).json(result);
   } catch (err: any) {
     res.status(500).json({ status: 'error', message: err.message });
   }

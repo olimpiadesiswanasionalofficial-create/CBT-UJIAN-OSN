@@ -29,6 +29,12 @@ import {
 } from './sync-mapper';
 import { externalSyncClient } from './external-sync';
 import {
+  DEFAULT_PRIMARY_CBT_ORIGIN,
+  mergeAuthoritativePrimaryPayload,
+  resolvePrimaryCbtOrigin,
+  shouldPullFromPrimarySource,
+} from './primary-source-sync';
+import {
   loadPersistedSnapshotSafe,
   mergePersistedConfigNonDestructive,
   mergePersistedExternalSyncSettingsNonDestructive,
@@ -399,6 +405,8 @@ class CbtStorageService {
   private seedFilePaths: string[];
   private autoSyncIntervalId: ReturnType<typeof setInterval> | null = null;
   private isAutoPullInFlight = false;
+  private isPrimaryPullInFlight = false;
+  private runtimeRequestHost: string | null = null;
   private initializedFromExistingStore = false;
   private lastKnownStoreMtimeMs = 0;
   private deletedStudentKeys = new Set<string>();
@@ -3727,6 +3735,124 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
     }
   }
 
+  public markRequestHost(host?: string | null) {
+    const cleanHost = String(host || '').trim().toLowerCase();
+    if (cleanHost) {
+      this.runtimeRequestHost = cleanHost;
+    }
+  }
+
+  public async syncFromPrimarySource(options?: {
+    background?: boolean;
+    force?: boolean;
+    requestHost?: string | null;
+  }) {
+    const origin = resolvePrimaryCbtOrigin(process.env);
+    const requestHost = options?.requestHost ?? this.runtimeRequestHost;
+    const allowed = options?.force
+      ? shouldPullFromPrimarySource({
+          env: { ...process.env, PRIMARY_CBT_SYNC_ENABLED: 'true' },
+          requestHost,
+          primaryOrigin: origin,
+        })
+      : shouldPullFromPrimarySource({
+          env: process.env,
+          requestHost,
+          primaryOrigin: origin,
+        });
+
+    if (!allowed) {
+      return {
+        status: 'skipped' as const,
+        primaryOrigin: origin,
+        changed: false,
+        message: 'Sinkronisasi dari domain utama dilewati karena server ini berjalan sebagai host utama/produksi.',
+        totalStudents: this.students.length,
+        totalResults: this.results.length,
+      };
+    }
+
+    if (this.isPrimaryPullInFlight) {
+      return {
+        status: 'skipped' as const,
+        primaryOrigin: origin,
+        changed: false,
+        message: 'Sinkronisasi dari domain utama sedang berjalan.',
+        totalStudents: this.students.length,
+        totalResults: this.results.length,
+      };
+    }
+
+    this.isPrimaryPullInFlight = true;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    if (typeof timer.unref === 'function') timer.unref();
+    try {
+      const url = `${origin}/api/external-app/export`;
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        return {
+          status: 'error' as const,
+          primaryOrigin: origin,
+          changed: false,
+          message: `Gagal mengambil data dari ${origin} (HTTP ${res.status}).`,
+          totalStudents: this.students.length,
+          totalResults: this.results.length,
+        };
+      }
+      const payload = await res.json();
+      const merged = mergeAuthoritativePrimaryPayload(payload, this.students, this.results);
+      if (!merged.ok) {
+        return {
+          status: 'error' as const,
+          primaryOrigin: origin,
+          changed: false,
+          message: merged.reason || 'Payload data utama tidak valid.',
+          totalStudents: this.students.length,
+          totalResults: this.results.length,
+        };
+      }
+      if (merged.changed) {
+        this.students = merged.students;
+        this.results = merged.results;
+        this.revision += 1;
+        this.cacheEpoch += 1;
+        this.updatedAt = new Date().toISOString();
+        this.lastMutationReason = `sync_primary_${DEFAULT_PRIMARY_CBT_ORIGIN.replace(/^https?:\/\//, '')}`;
+        this.saveToFile();
+        this.emitSyncEvent();
+      }
+      return {
+        status: 'success' as const,
+        primaryOrigin: origin,
+        changed: merged.changed,
+        message: merged.changed
+          ? `Data disinkronkan dari ${origin}: ${this.students.length} peserta, ${this.results.length} hasil ujian.`
+          : `Data sudah sinkron dengan ${origin} (${this.students.length} peserta, ${this.results.length} hasil ujian).`,
+        totalStudents: this.students.length,
+        totalResults: this.results.length,
+        revision: this.revision,
+      };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        status: 'error' as const,
+        primaryOrigin: origin,
+        changed: false,
+        message: `Gagal terhubung ke ${origin}: ${msg}`,
+        totalStudents: this.students.length,
+        totalResults: this.results.length,
+      };
+    } finally {
+      clearTimeout(timer);
+      this.isPrimaryPullInFlight = false;
+    }
+  }
+
   public startPeriodicAutoSync(intervalMs = 45_000) {
     if (this.autoSyncIntervalId) return;
 
@@ -3734,6 +3860,12 @@ KEMBALIKAN HANYA MURNI VALID JSON ARRAY TANPA FORMAT MARKDOWN LAIN (tanpa \`\`\`
       try {
         if (this.wipedAt !== null) {
           // Respect explicit admin purge: never resurrect participants/results via background external pulls
+          return;
+        }
+        // In dev/preview environments, mirror https://ujiancbt.ai.studio as the single authoritative source
+        // and DO NOT push stale dev data out to companion bots/webhooks.
+        if (shouldPullFromPrimarySource({ env: process.env, requestHost: this.runtimeRequestHost })) {
+          await this.syncFromPrimarySource({ background: true });
           return;
         }
         if (this.externalSyncSettings.enabled !== false) {

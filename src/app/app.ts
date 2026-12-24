@@ -39,6 +39,13 @@ import {
 } from './utils/certificate-award';
 import { countAnsweredQuestions, shouldAutoPromptFinishExam } from './utils/exam-completion';
 import {
+  ResultFollowUpType,
+  buildResultFollowUpMessage,
+  buildResultScoreConfirmationMessage,
+  buildWhatsAppSendUrl,
+  resolveResultWaPhone,
+} from './utils/result-wa-messages';
+import {
   EnrichedRekapExportRow,
   buildEnrichedRekapExportRows,
   buildFilterSummaryText,
@@ -233,7 +240,6 @@ export class App implements OnInit, OnDestroy {
   readonly publicSearchKeyword = signal<string>('');
   readonly publicFilterJenjang = signal<string>('ALL');
   readonly publicFilterMapel = signal<string>('ALL');
-  readonly publicWinnersMobileView = signal<'table' | 'card'>('table');
 
   // Community WhatsApp, Learning PDF & Closing Bonus State
   readonly officialWaGroupUrl = OFFICIAL_WA_GROUP_URL;
@@ -1061,6 +1067,8 @@ export class App implements OnInit, OnDestroy {
             if (this.activeScreen() === 'ADMIN') {
               this.loadAdminData();
             }
+          } else {
+            this.cbtService.clearAdminSessionToken();
           }
         },
         error: () => {
@@ -2566,15 +2574,27 @@ export class App implements OnInit, OnDestroy {
   // -------------------------------------------------------------
   // Admin Login & Dashboard Operations
   // -------------------------------------------------------------
-  handleAdminLogin() {
+  readonly isLoggingInAdmin = signal<boolean>(false);
+  private adminLoginRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  handleAdminLogin(attempt = 0) {
     if (this.adminLoginForm.invalid) {
       this.portalAlert.set({ text: 'Masukkan Username dan Password Admin!', isError: true });
       return;
     }
+    if (attempt === 0 && this.isLoggingInAdmin()) {
+      return;
+    }
+    if (this.adminLoginRetryTimer) {
+      clearTimeout(this.adminLoginRetryTimer);
+      this.adminLoginRetryTimer = null;
+    }
+    this.isLoggingInAdmin.set(true);
 
     const { username, password } = this.adminLoginForm.value;
     this.cbtService.verifyAdminLogin({ username: username || '', password: password || '' }).subscribe({
       next: res => {
+        this.isLoggingInAdmin.set(false);
         if (res.status === 'success') {
           if (res.adminToken) {
             this.cbtService.setAdminSessionToken(res.adminToken);
@@ -2587,7 +2607,30 @@ export class App implements OnInit, OnDestroy {
         }
       },
       error: err => {
-        const msg = err?.error?.message || err?.message || 'Terjadi gangguan koneksi ke server.';
+        const status = Number(err?.status || 0);
+        const isTransientGateway = status === 0 || status === 502 || status === 503 || status === 504;
+        const retryDelaysMs = [2000, 3000, 4000, 5000, 6000, 8000];
+        if (
+          isTransientGateway &&
+          attempt < retryDelaysMs.length &&
+          this.activeScreen() === 'PORTAL' &&
+          this.activePortalRole() === 'ADMIN'
+        ) {
+          const delayMs = retryDelaysMs[attempt];
+          this.portalAlert.set({
+            text: `Server sedang bangun / menyiapkan layanan (HTTP ${status || 'menghubungkan'}). Mencoba login otomatis ${attempt + 1}/${retryDelaysMs.length}...`,
+            isError: false,
+          });
+          this.adminLoginRetryTimer = setTimeout(() => {
+            this.adminLoginRetryTimer = null;
+            this.handleAdminLogin(attempt + 1);
+          }, delayMs);
+          return;
+        }
+        this.isLoggingInAdmin.set(false);
+        const msg = isTransientGateway
+          ? 'Server sedang restart atau sibuk (HTTP ' + (status || 'koneksi terputus') + '). Silakan tunggu beberapa detik lalu coba login lagi.'
+          : (err?.error?.message || err?.message || 'Terjadi gangguan koneksi ke server.');
         this.portalAlert.set({ text: 'Gagal login admin: ' + msg, isError: true });
       }
     });
@@ -3567,6 +3610,49 @@ export class App implements OnInit, OnDestroy {
     if (phone.startsWith('0')) phone = '62' + phone.substring(1);
 
     window.open(`https://api.whatsapp.com/send?phone=${phone}&text=${encodeURIComponent(msg)}`, '_blank');
+  }
+
+  private getResultWaContext(r: ExamResult) {
+    const tokenUpper = String(r.tokenAkses || '').trim().toUpperCase();
+    const stu = tokenUpper
+      ? this.adminStudents().find(s => String(s.tokenAkses || '').trim().toUpperCase() === tokenUpper)
+      : undefined;
+    const portalUrl = typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+    const cfg = this.systemConfig();
+    return {
+      student: stu || null,
+      phone: resolveResultWaPhone(r, stu || null),
+      options: {
+        formattedTimestamp: this.formatTimestamp(r.timestamp),
+        formattedDuration: this.formatSeconds(r.waktuDetik),
+        finalTicketStatus: this.getResultFinalTicketStatus(r),
+        rekeningPembayaran: cfg.REKENING_PEMBAYARAN || 'BCA 555-512-4926 A/N ATMA',
+        portalUrl,
+        waGroupUrl: OFFICIAL_WA_GROUP_URL,
+        waChannelUrl: OFFICIAL_WA_CHANNEL_URL,
+      },
+    };
+  }
+
+  private openResultWhatsApp(r: ExamResult, phone: string, message: string) {
+    if (!phone) {
+      this.showToast(`Nomor WhatsApp untuk peserta ${r.namaAnak} belum tersedia atau tidak valid.`, true);
+      return;
+    }
+    const url = buildWhatsAppSendUrl(phone, message);
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  sendResultScoreConfirmationWA(r: ExamResult) {
+    const ctx = this.getResultWaContext(r);
+    const msg = buildResultScoreConfirmationMessage(r, ctx.student, ctx.options);
+    this.openResultWhatsApp(r, ctx.phone, msg);
+  }
+
+  sendResultFollowUpWA(r: ExamResult, type: ResultFollowUpType) {
+    const ctx = this.getResultWaContext(r);
+    const msg = buildResultFollowUpMessage(r, ctx.student, type, ctx.options);
+    this.openResultWhatsApp(r, ctx.phone, msg);
   }
 
   // -------------------------------------------------------------
@@ -6401,6 +6487,10 @@ export class App implements OnInit, OnDestroy {
     };
   });
 
+  canRunAutoPassInModal(): boolean {
+    return this.activeScreen() === 'ADMIN' && this.cbtService.hasAdminSessionToken();
+  }
+
   runAutoPassBelowStandardResults() {
     if (this.isAutoPassingResults()) return;
     this.isAutoPassingResults.set(true);
@@ -6411,6 +6501,15 @@ export class App implements OnInit, OnDestroy {
         this.isAutoPassingResults.set(false);
         if (res?.status === 'success') {
           this.showToast(res.message || 'Auto-lolos nilai berhasil dijalankan.', false);
+          if (this.showPublicWinnersModal()) {
+            this.cbtService.getPublicWinners().subscribe({
+              next: d => {
+                if (d && d.status === 'success' && Array.isArray(d.winners)) {
+                  this.publicWinners.set(d.winners);
+                }
+              },
+            });
+          }
           this.endAdminMutation(true);
         } else {
           this.showToast(res?.message || 'Gagal menjalankan auto-lolos nilai.', true);
